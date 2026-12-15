@@ -526,7 +526,13 @@ impl TextTextureState {
         if self.last_text.as_deref() == Some(text) {
             return false;
         }
-        self.last_text = Some(text.to_string());
+        match &mut self.last_text {
+            Some(buf) => {
+                buf.clear();
+                buf.push_str(text);
+            }
+            None => self.last_text = Some(text.to_string()),
+        }
         self.pending = Some(self.image(text));
         true
     }
@@ -876,6 +882,7 @@ mod tests {
             height: 4,
             gap: 0,
             chars: Vec::new(),
+            ..Default::default()
         };
         let mut lib = FontLibrary::new(&dir);
         lib.index = Some(vec![font]);

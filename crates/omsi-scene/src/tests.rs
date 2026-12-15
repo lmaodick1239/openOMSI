@@ -203,6 +203,7 @@ fn a_helper_text_the_font_cannot_draw_comes_from_the_interface_font() {
         height: 27,
         gap: 1,
         chars,
+        ..Default::default()
     };
     let (aw, ah) = (256u32, 32u32);
     let atlas = FontAtlas::new(
