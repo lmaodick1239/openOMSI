@@ -464,6 +464,107 @@ impl Traffic {
         }
     }
 
+    /// Plan which nearby traffic-light lamps are due this frame and gather unique script updates
+    /// that can be stepped in parallel before ordered renderer updates.
+    fn plan_lamp_updates(
+        &mut self,
+        light_objects: &[crate::scene::LightObject],
+        lamps: &omsi_sim::scenery::LampScripts,
+        near: Option<glam::DVec3>,
+        frame_dt: f32,
+        debug_lamps: bool,
+    ) -> (Vec<Option<LampFramePlan>>, HashMap<u64, LampScriptUpdate>) {
+        let inputs: Vec<_> = light_objects
+            .iter()
+            .map(|lamp| LampPrepInput {
+                pos: lamp.pos,
+                key: lamp
+                    .script
+                    .map(|k| k as usize)
+                    .unwrap_or(lamp.parent as usize ^ lamp.index),
+                animated: lamp.animated,
+            })
+            .collect();
+        let prepared = prepare_lamp_updates(&inputs, near, self.lamp_turn);
+        let mut script_refs = HashMap::<u64, usize>::new();
+        for key in light_objects.iter().filter_map(|lamp| lamp.script) {
+            *script_refs.entry(key).or_default() += 1;
+        }
+        let mut plans = vec![None; light_objects.len()];
+        let mut unique_script_updates = HashMap::<u64, LampScriptUpdate>::new();
+        for (index, (lamp, prep)) in light_objects.iter().zip(prepared).enumerate() {
+            debug_assert_eq!(prep.index, index);
+            if debug_lamps && lamp.animated {
+                log::info!(
+                    "moving lamp at ({:.1}, {:.1}), {:.0} m from the viewer",
+                    lamp.pos.x,
+                    lamp.pos.y,
+                    prep.distance
+                );
+            }
+            if prep.distance > 1200.0 {
+                continue;
+            }
+            let key = lamp
+                .script
+                .map(|k| k as usize)
+                .unwrap_or(lamp.parent as usize ^ lamp.index);
+            if !prep.update {
+                if prep.distance > LAMP_NEAR && lamp.script.is_some() {
+                    *self.lamp_owed.entry(key).or_default() += frame_dt;
+                }
+                continue;
+            }
+            let dt = frame_dt + self.lamp_owed.remove(&key).unwrap_or(0.0);
+            let (state, request) = match self
+                .controller_of_object
+                .get(&lamp.parent)
+                .and_then(|&c| self.sim.lights.get(c))
+            {
+                Some(ctl) if lamp.any_light && ctl.lights.len() > 1 => {
+                    let open = |s: i32| match s {
+                        6..=8 => 3,
+                        3..=5 => 2,
+                        9..=11 => 1,
+                        0..=2 => 0,
+                        _ => -1,
+                    };
+                    let li = (0..ctl.lights.len())
+                        .max_by_key(|&i| open(ctl.state(i)))
+                        .unwrap_or(0);
+                    (ctl.state(li), ctl.request.iter().any(|r| *r))
+                }
+                Some(ctl) => (
+                    ctl.state(lamp.index),
+                    ctl.request.get(lamp.index).copied().unwrap_or(false),
+                ),
+                None => (omsi_sim::traffic::UNLINKED_PHASE, false),
+            };
+            let vars = omsi_sim::scenery::SceneryVars {
+                nightlight: self.sim.night as i32 as f32,
+                in_use: 1.0,
+                traffic_light_phase: state as f32,
+                traffic_light_approach: request as i32 as f32,
+                switch: None,
+            };
+            let script_key = lamp.script;
+            if let Some(script_key) = script_key {
+                if script_refs.get(&script_key) == Some(&1) && lamps.has_unique_key(script_key) {
+                    unique_script_updates.insert(script_key, LampScriptUpdate { dt, vars });
+                }
+            }
+            plans[index] = Some(LampFramePlan {
+                distance: prep.distance,
+                dt,
+                state,
+                request,
+                vars,
+                script_key,
+            });
+        }
+        (plans, unique_script_updates)
+    }
+
     /// The traffic light lamps (see `sync`).
     fn sync_lamps(
         &mut self,
@@ -483,74 +584,42 @@ impl Traffic {
         let near = self.sim.viewer.map(|v| v.pos);
         let debug_lamps = omsi_cfg::flags::OMSI_DEBUG_LAMPS.is_set();
         // Far lamps take turns: each one every `LAMP_TURNS`th frame, its script run on the
-        // time it was owed. All of them in 1.2 km, every frame, one after the other on the
-        // frame's thread, were a good part of the traffic's frame; a lamp 300 m off that
-        // changes a frame or three late shows nobody anything (a moving barrier always runs).
+        // time it was owed. Lamps in range update every frame; independent scripts can be
+        // stepped together, while renderer effects and shared-script updates remain ordered.
+        // A lamp 300 m off may change a frame or three late without anyone noticing.
         self.lamp_turn = self.lamp_turn.wrapping_add(1);
         if self.lamp_owed.len() > 8192 {
             self.lamp_owed.clear();
         }
-        for lamp in world.light_objects.lock().iter_mut() {
-            if debug_lamps && lamp.animated {
-                log::info!(
-                    "moving lamp at ({:.1}, {:.1}), {:.0} m from the viewer",
-                    lamp.pos.x,
-                    lamp.pos.y,
-                    near.map(|p| (lamp.pos - p).length()).unwrap_or(0.0)
-                );
-            }
-            let dist = near.map(|p| (lamp.pos - p).length()).unwrap_or(0.0);
-            if dist > 1200.0 {
-                continue;
-            }
-            let key = lamp
-                .script
-                .map(|k| k as usize)
-                .unwrap_or(lamp.parent as usize ^ lamp.index);
-            if dist > LAMP_NEAR && !lamp.animated && !lamp_turn_now(key, self.lamp_turn) {
-                if lamp.script.is_some() {
-                    *self.lamp_owed.entry(key).or_default() += frame_dt;
+        let mut light_objects = world.light_objects.lock();
+        let (plans, unique_script_updates) =
+            self.plan_lamp_updates(&light_objects, lamps, near, frame_dt, debug_lamps);
+        let parallel_scripts = unique_script_updates.len() >= LAMP_PREPARE_PARALLEL_MIN;
+        if parallel_scripts {
+            // Only scripts referenced by exactly one light object and stored under a unique
+            // key are independent. Duplicate references stay in the ordered update loop below.
+            let helpers =
+                omsi_cfg::par::helpers_for(unique_script_updates.len() as f64 * 0.0005, 0.0005);
+            lamps.frame_each_mut(helpers, |script| {
+                if let Some(update) = unique_script_updates.get(&script.key) {
+                    script.inst.update(update.dt, &update.vars);
                 }
-                continue;
-            }
-            let dt = frame_dt + self.lamp_owed.remove(&key).unwrap_or(0.0);
-            let (state, request) = match self
-                .controller_of_object
-                .get(&lamp.parent)
-                .and_then(|&c| self.sim.lights.get(c))
-            {
-                Some(ctl) if lamp.any_light && ctl.lights.len() > 1 => {
-                    // the most open of the crossing's lights (see `LightObject::any_light`)
-                    let open = |s: i32| match s {
-                        6..=8 => 3,
-                        3..=5 => 2,
-                        9..=11 => 1,
-                        0..=2 => 0,
-                        _ => -1,
-                    };
-                    let li = (0..ctl.lights.len())
-                        .max_by_key(|&i| open(ctl.state(i)))
-                        .unwrap_or(0);
-                    (ctl.state(li), ctl.request.iter().any(|r| *r))
-                }
-                Some(ctl) => (
-                    ctl.state(lamp.index),
-                    ctl.request.get(lamp.index).copied().unwrap_or(false),
-                ),
-                // a lamp that names no crossing, or one whose crossing has no program,
-                // reads the engine's dummy (see `UNLINKED_PHASE`): red, as in OMSI
-                None => (omsi_sim::traffic::UNLINKED_PHASE, false),
-            };
+            });
+        }
+        for (lamp, plan) in light_objects.iter_mut().zip(plans) {
+            let Some(plan) = plan else { continue };
+            let dist = plan.distance;
+            let state = plan.state;
+            let request = plan.request;
+            let vars = plan.vars;
+            let script_key = plan.script_key;
             let (r, y, g) = TrafficLightController::lamps(state);
-            if let Some(s) = lamp.script.and_then(|k| lamps.get_mut(k)) {
-                let vars = omsi_sim::scenery::SceneryVars {
-                    nightlight: self.sim.night as i32 as f32,
-                    in_use: 1.0,
-                    traffic_light_phase: state as f32,
-                    traffic_light_approach: request as i32 as f32,
-                    switch: None,
-                };
-                s.update(dt, &vars);
+            if let Some(s) = script_key.and_then(|k| lamps.get_mut(k)) {
+                if !parallel_scripts
+                    || !script_key.is_some_and(|key| unique_script_updates.contains_key(&key))
+                {
+                    s.update(plan.dt, &plan.vars);
+                }
                 // `OMSI_DEBUG_LAMPS`: where the moving lamps are (barriers) and how far their
                 // meshes are turned, each time the lamps are updated
                 if lamp.animated && debug_lamps {
@@ -1010,6 +1079,62 @@ const LAMP_NEAR: f64 = 300.0;
 const TEXT_NEAR: f64 = 250.0;
 /// A far lamp is updated every this many frames.
 const LAMP_TURNS: u32 = 4;
+/// Avoid starting parallel work for a handful of lamps.
+const LAMP_PREPARE_PARALLEL_MIN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct LampPrepInput {
+    pos: glam::DVec3,
+    key: usize,
+    animated: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LampPreparation {
+    index: usize,
+    distance: f64,
+    update: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LampScriptUpdate {
+    dt: f32,
+    vars: omsi_sim::scenery::SceneryVars,
+}
+
+#[derive(Clone, Copy)]
+struct LampFramePlan {
+    distance: f64,
+    dt: f32,
+    state: i32,
+    request: bool,
+    vars: omsi_sim::scenery::SceneryVars,
+    script_key: Option<u64>,
+}
+
+/// Prepare immutable spatial/scheduling data; independent script updates may run in parallel,
+/// while script aliasing and renderer effects are handled in original lamp order.
+fn prepare_lamp_updates(
+    inputs: &[LampPrepInput],
+    near: Option<glam::DVec3>,
+    turn: u32,
+) -> Vec<LampPreparation> {
+    let prepare = |(index, input): (usize, &LampPrepInput)| {
+        let distance = near.map_or(0.0, |p| (input.pos - p).length());
+        LampPreparation {
+            index,
+            distance,
+            update: distance <= 1200.0
+                && (distance <= LAMP_NEAR || input.animated || lamp_turn_now(input.key, turn)),
+        }
+    };
+    if inputs.len() >= LAMP_PREPARE_PARALLEL_MIN {
+        use rayon::prelude::*;
+        inputs.par_iter().enumerate().map(prepare).collect()
+    } else {
+        inputs.iter().enumerate().map(prepare).collect()
+    }
+}
 
 fn red_masks_green(scripted_red: bool, scripted_green: bool, red: f32) -> bool {
     red >= 0.5 && !(scripted_red && scripted_green)
@@ -1025,6 +1150,48 @@ fn lamp_turn_now(key: usize, turn: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lamp_preparation_preserves_order_and_marks_only_due_lamps() {
+        let far_key = (0..usize::MAX).find(|&key| !lamp_turn_now(key, 0)).unwrap();
+        let mut inputs = vec![
+            LampPrepInput {
+                pos: glam::DVec3::new(10.0, 0.0, 0.0),
+                key: 7,
+                animated: false,
+            },
+            LampPrepInput {
+                pos: glam::DVec3::new(500.0, 0.0, 0.0),
+                key: far_key,
+                animated: false,
+            },
+            LampPrepInput {
+                pos: glam::DVec3::new(500.0, 0.0, 0.0),
+                key: far_key,
+                animated: true,
+            },
+            LampPrepInput {
+                pos: glam::DVec3::new(1300.0, 0.0, 0.0),
+                key: 7,
+                animated: true,
+            },
+        ];
+        let filler = inputs[0];
+        inputs.resize(LAMP_PREPARE_PARALLEL_MIN, filler);
+
+        let prepared = prepare_lamp_updates(&inputs, Some(glam::DVec3::ZERO), 0);
+
+        assert_eq!(prepared.len(), inputs.len());
+        assert_eq!(
+            prepared.iter().map(|p| p.index).collect::<Vec<_>>(),
+            (0..inputs.len()).collect::<Vec<_>>()
+        );
+        assert!(prepared[0].update);
+        assert!(!prepared[1].update, "far static lamp waits for its turn");
+        assert!(prepared[2].update, "animated lamp updates every frame");
+        assert!(!prepared[3].update, "lamps beyond 1.2 km are skipped");
+        assert_eq!(prepared[0].distance, 10.0);
+    }
 
     /// A far lamp gets its turn once in every `LAMP_TURNS` frames, and the lamps' turns are
     /// spread over those frames.

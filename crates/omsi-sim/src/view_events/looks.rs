@@ -148,7 +148,25 @@ impl crate::ai_traffic::TrafficSim {
         let tick = (self.time as f64 * 2.0) as u64;
         let mut budget = limits.upload_budget;
         let camera = self.camera;
-        for (c, frame) in self.cars.iter_mut().zip(out.cars.iter_mut()) {
+        // The per-car page/text rendering has no shared output buffer. Keep its collected
+        // indices beside each car; snapshot packing and upload-budget decisions stay ordered.
+        let visible = self.cars.iter().filter(|c| c.vehicle.ai_visuals).count();
+        let mut text_indices = vec![Vec::new(); self.cars.len()];
+        if visible >= 8 {
+            let mut jobs: Vec<_> = self
+                .cars
+                .iter_mut()
+                .zip(text_indices.iter_mut())
+                .filter(|(c, _)| c.vehicle.ai_visuals)
+                .map(|(c, indices)| (&mut c.vehicle, indices))
+                .collect();
+            let helpers = omsi_cfg::par::helpers_for(visible as f64 * 0.0005, 0.0005);
+            omsi_cfg::par::frame_each(&mut jobs, helpers, |(v, indices)| {
+                v.update_html_textures();
+                **indices = v.update_text_textures();
+            });
+        }
+        for (car_index, (c, frame)) in self.cars.iter_mut().zip(out.cars.iter_mut()).enumerate() {
             debug_assert_eq!(c.id, frame.id);
             frame.looks = None;
             if !c.vehicle.ai_visuals {
@@ -165,10 +183,17 @@ impl crate::ai_traffic::TrafficSim {
                 }
             }
             // the body's pages, its interior lamps, its text textures, its scripts' pictures
-            v.update_html_textures();
+            if visible < 8 {
+                v.update_html_textures();
+            }
             let mut lamps = vec![lamps_on(&v.ty, |n| v.var(n), &mut out.lamps)];
             let mut text_uploads = Vec::new();
-            for i in v.update_text_textures() {
+            let changed_text = if visible >= 8 {
+                std::mem::take(&mut text_indices[car_index])
+            } else {
+                v.update_text_textures()
+            };
+            for i in changed_text {
                 let tt = &mut v.text_textures[i];
                 if let Some(img) = tt.pending.take() {
                     text_uploads.push((
