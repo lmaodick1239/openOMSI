@@ -8,6 +8,9 @@ mod transient;
 mod triple;
 mod xr_eye;
 
+#[cfg(test)]
+use triple::TRIPLE_VIEW_ORDER;
+
 pub(super) struct PreparedTripleView {
     plan: Option<(
         Vec<(usize, f32, bool)>,

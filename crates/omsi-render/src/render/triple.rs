@@ -4,7 +4,7 @@
 use super::PreparedTripleView;
 use crate::*;
 
-const TRIPLE_VIEW_ORDER: [usize; 3] = [1, 0, 2];
+pub(super) const TRIPLE_VIEW_ORDER: [usize; 3] = [1, 0, 2];
 
 impl Renderer {
     /// Three independently culled and shaded physical panels, composited into a
