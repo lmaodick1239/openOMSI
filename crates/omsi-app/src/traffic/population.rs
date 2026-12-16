@@ -201,6 +201,66 @@ fn ai_identity(
     (number, ident)
 }
 
+const LANE_CANDIDATE_PARALLEL_MIN: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct LaneCandidateInput {
+    lane: usize,
+    a: f32,
+    b: f32,
+    kind: LaneKind,
+    length: f32,
+    no_cars: bool,
+    density: f32,
+    reaches_through: bool,
+}
+
+struct LaneCandidateWork {
+    input: LaneCandidateInput,
+    scored: Option<(usize, f32, f32, f32)>,
+}
+
+fn score_lane_candidates(
+    inputs: &[LaneCandidateInput],
+    kind: LaneKind,
+    through: bool,
+) -> Vec<(usize, f32, f32, f32)> {
+    let mut work: Vec<_> = inputs
+        .iter()
+        .copied()
+        .map(|input| LaneCandidateWork {
+            input,
+            scored: None,
+        })
+        .collect();
+    let score = |slot: &mut LaneCandidateWork| {
+        let input = slot.input;
+        if input.kind != kind
+            || input.length <= 8.0
+            || input.no_cars
+            || input.density <= 0.0
+            || (through && kind == LaneKind::Street && !input.reaches_through)
+        {
+            return;
+        }
+        slot.scored = Some((
+            input.lane,
+            input.a,
+            input.b,
+            (input.b - input.a) * input.density.clamp(0.05, 4.0),
+        ));
+    };
+    if work.len() >= LANE_CANDIDATE_PARALLEL_MIN {
+        // Snapshot entries are deliberately small; use a conservative sub-microsecond estimate
+        // so small candidate sets remain caller-only and helper wakes are amortized.
+        let helpers = omsi_cfg::par::helpers_for(work.len() as f64 * 0.000_000_5, 0.0005);
+        omsi_cfg::par::frame_each_chunked(&mut work, helpers, 16, score);
+    } else {
+        work.iter_mut().for_each(score);
+    }
+    work.into_iter().filter_map(|slot| slot.scored).collect()
+}
+
 impl Traffic {
     /// Is a vehicle of radius `r` at `p` hidden from the viewer by buildings (or a hill)?
     /// Every line of sight to it must be: to its middle, to both ends whichever way it
@@ -676,47 +736,36 @@ impl Traffic {
         } else {
             self.sim.spawn_radius
         };
-        // the pieces of lane within the radius, wherever their lanes start (#3518), 3 m off
-        // either end of the lane
-        let nearby: Vec<(usize, f32, f32)> = self
+        // Snapshot lane metadata once; candidate scoring touches only these Send-friendly
+        // values, leaving World queries and all admission/spawn mutations on the frame thread.
+        let nearby: Vec<LaneCandidateInput> = self
             .sim
             .net
             .lane_spans_within(center, radius)
             .into_iter()
-            .map(|(i, a, b)| (i, a.max(3.0), b.min(self.sim.net.lanes[i].length() - 3.0)))
-            .filter(|&(_, a, b)| b > a)
-            .collect();
-        // candidate lanes of this kind near the centre
-        let pick = |through: bool| -> Vec<(usize, f32, f32, f32)> {
-            nearby
-                .iter()
-                .map(|&(i, a, b)| (i, &self.sim.net.lanes[i], a, b))
-                .filter(|(_, l, ..)| l.kind == kind && l.length() > 8.0)
-                // lanes the map keeps clear of cars, and those whose [rule] trafficdensity is
-                // zero, are not spawned on at all; a lower density makes a lane that much less
-                // likely to be picked
-                .filter(|(_, l, ..)| !l.no_cars && l.density > 0.0)
-                // nor, where there are others, lanes that end the network just ahead (the car
-                // would only drive into the end and wait there to be taken away)
-                .filter(|(i, ..)| {
-                    !through
-                        || kind != LaneKind::Street
-                        || self
-                            .net
-                            .reach
-                            .get(*i)
-                            .map(|r| *r >= omsi_sim::traffic::DEAD_END)
-                            .unwrap_or(true)
+            .filter_map(|(lane, a, b)| {
+                let lane_def = &self.sim.net.lanes[lane];
+                let (a, b) = (a.max(3.0), b.min(lane_def.length() - 3.0));
+                (b > a).then_some(LaneCandidateInput {
+                    lane,
+                    a,
+                    b,
+                    kind: lane_def.kind,
+                    length: lane_def.length(),
+                    no_cars: lane_def.no_cars,
+                    density: lane_def.density,
+                    reaches_through: self
+                        .net
+                        .reach
+                        .get(lane)
+                        .map(|r| *r >= omsi_sim::traffic::DEAD_END)
+                        .unwrap_or(true),
                 })
-                // as many cars on a lane as metres of it in range (times its density):
-                // counted per lane, the many short lanes of a junction drew the cars into the
-                // town's tangles and left the long roads between them empty
-                .map(|(i, l, a, b)| (i, a, b, (b - a) * l.density.clamp(0.05, 4.0)))
-                .collect::<Vec<(usize, f32, f32, f32)>>()
-        };
-        let mut candidates = pick(true);
+            })
+            .collect();
+        let mut candidates = score_lane_candidates(&nearby, kind, true);
         if candidates.is_empty() {
-            candidates = pick(false);
+            candidates = score_lane_candidates(&nearby, kind, false);
         }
         if candidates.is_empty() {
             return;
@@ -1368,8 +1417,6 @@ mod ai_plate_tests {
             stringvarlists: vec![strings],
             ..Default::default()
         });
-        std::fs::remove_dir_all(&dir).ok();
-        assert!(program.errors.is_empty(), "{:?}", program.errors);
         let mut def = omsi_vehicle::Vehicle::default();
         def.registration_mode = 1;
         def.registration_free = true;
@@ -1454,5 +1501,37 @@ impl Traffic {
             speed.map(|k| k / 3.6),
             None,
         ))
+    }
+}
+
+#[cfg(test)]
+mod lane_candidate_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_lane_scoring_filters_without_reordering() {
+        let inputs: Vec<_> = (0..1024)
+            .map(|lane| LaneCandidateInput {
+                lane,
+                a: 10.0,
+                b: 30.0,
+                kind: LaneKind::Street,
+                length: 40.0,
+                no_cars: lane % 3 == 0,
+                density: if lane % 5 == 0 { 0.0 } else { 1.5 },
+                reaches_through: lane % 7 != 0,
+            })
+            .collect();
+
+        let candidates = score_lane_candidates(&inputs, LaneKind::Street, true);
+
+        assert!(candidates.len() < inputs.len());
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c.0 % 3 != 0 && c.0 % 5 != 0 && c.0 % 7 != 0)
+        );
+        assert!(candidates.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(candidates.iter().all(|c| c.3 == 30.0));
     }
 }

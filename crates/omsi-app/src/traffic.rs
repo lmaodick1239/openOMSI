@@ -90,15 +90,8 @@ pub struct Traffic {
     /// the player's own bus is heard from its cab (#1286).
     pub(crate) riding_sounds: Option<(u64, omsi_audio::SoundSet)>,
     pub(crate) ridden: Option<u64>,
-    /// `[sound_ai]` configurations by file.
-    pub(crate) sound_cfgs: HashMap<std::path::PathBuf, Option<Arc<omsi_vehicle::SoundCfg>>>,
     /// Shared script environment for existing AI and for their next `{init}`.
     script_environment: Option<ScriptEnvironment>,
-    /// What each vehicle definition (by its file) is heard with, its paths resolved once:
-    /// a car waiting for its clips looked them all up on the disk again every frame, and a
-    /// car without a usable sound configuration did so as long as it was near.
-    pub(crate) sound_plans:
-        HashMap<std::path::PathBuf, Option<Arc<crate::view_sync::traffic_audio::SoundPlan>>>,
     /// The traffic light lamps updated in turns far off (see `view_sync::traffic`): the
     /// frames counted, and the seconds each far lamp's script is owed, by script.
     pub(crate) lamp_turn: u32,
@@ -142,9 +135,7 @@ impl Traffic {
             orphan_sounds: Vec::new(),
             riding_sounds: None,
             ridden: None,
-            sound_cfgs: HashMap::new(),
             script_environment: None,
-            sound_plans: HashMap::new(),
             lamp_turn: 0,
             lamp_owed: HashMap::new(),
             table: Default::default(),

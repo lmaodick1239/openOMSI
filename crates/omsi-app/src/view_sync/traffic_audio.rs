@@ -3,14 +3,73 @@
 use crate::traffic::Traffic;
 use glam::DVec3;
 use hashbrown::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, mpsc};
 
-/// A vehicle definition's `[sound_ai]` (else `[sound]`) configuration, the folder its clips
-/// are named from, and those clips' files.
+/// A vehicle definition's `[sound_ai]` (else `[sound]`) configuration, its folder, and its clips.
 pub(crate) struct SoundPlan {
     cfg: Arc<omsi_vehicle::SoundCfg>,
     dir: std::path::PathBuf,
     clips: Vec<std::path::PathBuf>,
+}
+
+enum PlanState {
+    Pending(mpsc::Receiver<Option<Arc<SoundPlan>>>),
+    Ready(Option<Arc<SoundPlan>>),
+}
+
+static SOUND_PLANS: OnceLock<std::sync::Mutex<HashMap<(std::path::PathBuf, bool), PlanState>>> = OnceLock::new();
+
+fn plans() -> &'static std::sync::Mutex<HashMap<(std::path::PathBuf, bool), PlanState>> {
+    SOUND_PLANS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn load_sound_plan(path: &std::path::Path) -> Option<Arc<SoundPlan>> {
+    let cfg = omsi_vehicle::SoundCfg::load(path)
+        .map_err(|e| log::warn!("{e}"))
+        .ok()
+        .map(Arc::new)?;
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let clips = omsi_audio::SoundSet::clip_paths(&cfg, &dir);
+    Some(Arc::new(SoundPlan { cfg, dir, clips }))
+}
+
+/// Apply completed config loads on the audio/update thread.
+fn drain_sound_plans() {
+    let mut plans = plans().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for state in plans.values_mut() {
+        let result = match state {
+            PlanState::Pending(rx) => Some(rx.try_recv()),
+            PlanState::Ready(_) => None,
+        };
+        match result {
+            Some(Ok(plan)) => *state = PlanState::Ready(plan),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => *state = PlanState::Ready(None),
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+        }
+    }
+}
+
+/// Request a plan once; configuration parsing and clip enumeration happen off the frame thread.
+fn sound_plan(def: &omsi_vehicle::Vehicle, prefer_full: bool) -> Option<Arc<SoundPlan>> {
+    let rel = if prefer_full {
+        def.sound.as_ref().or(def.sound_ai.as_ref())
+    } else {
+        def.sound_ai.as_ref().or(def.sound.as_ref())
+    }?;
+    let path = omsi_cfg::resolve_path(def.dir(), rel);
+    let key = (def.path.clone(), prefer_full);
+    let mut plans = plans().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match plans.get(&key) {
+        Some(PlanState::Ready(plan)) => return plan.clone(),
+        Some(PlanState::Pending(_)) => return None,
+        None => {}
+    }
+    let (tx, rx) = mpsc::channel();
+    plans.insert(key, PlanState::Pending(rx));
+    omsi_scene::threads::background_pool().spawn(move || {
+        let _ = tx.send(load_sound_plan(&path));
+    });
+    None
 }
 
 fn own_horn(cfg: &omsi_vehicle::SoundCfg) -> Option<&str> {
@@ -18,35 +77,6 @@ fn own_horn(cfg: &omsi_vehicle::SoundCfg) -> Option<&str> {
         let f = f.to_ascii_lowercase();
         f.contains("hupe") || f.contains("horn")
     })
-}
-
-/// The `SoundPlan` of `def`, made the first time it is asked for (None, remembered too: the
-/// definition names no sound, or its configuration does not load).
-fn sound_plan(
-    plans: &mut HashMap<std::path::PathBuf, Option<Arc<SoundPlan>>>,
-    cfgs: &mut HashMap<std::path::PathBuf, Option<Arc<omsi_vehicle::SoundCfg>>>,
-    def: &omsi_vehicle::Vehicle,
-) -> Option<Arc<SoundPlan>> {
-    if let Some(plan) = plans.get(def.path.as_path()) {
-        return plan.clone();
-    }
-    let plan = def.sound_ai.as_ref().or(def.sound.as_ref()).and_then(|rel| {
-        let path = omsi_cfg::resolve_path(def.dir(), rel);
-        let cfg = cfgs
-            .entry(path.clone())
-            .or_insert_with(|| {
-                omsi_vehicle::SoundCfg::load(&path)
-                    .map_err(|e| log::warn!("{e}"))
-                    .ok()
-                    .map(Arc::new)
-            })
-            .clone()?;
-        let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let clips = omsi_audio::SoundSet::clip_paths(&cfg, &dir);
-        Some(Arc::new(SoundPlan { cfg, dir, clips }))
-    });
-    plans.insert(def.path.clone(), plan.clone());
-    plan
 }
 
 impl Traffic {
@@ -71,6 +101,7 @@ impl Traffic {
         riding: Option<u64>,
         volume: f32,
     ) {
+        drain_sound_plans();
         self.update_riding_audio(audio, riding, volume);
         let freed = audio.trim_clips(std::time::Duration::from_secs(60));
         if freed > 0 && omsi_cfg::flags::OMSI_PROFILE.is_set() {
@@ -97,12 +128,12 @@ impl Traffic {
             }
             let d = (c.position - listener).length();
             if !self.sounds.contains_key(&c.id) && d < near {
-                let plan = sound_plan(&mut self.sound_plans, &mut self.sound_cfgs, &c.ty.def);
+                let plan = sound_plan(&c.ty.def, false);
                 if let Some(plan) = plan {
                     // an articulated bus's rear section sounds too (its engine, on a pusher)
                     let mut parts = Vec::new();
                     for (i, t) in c.part_types.iter().enumerate() {
-                        if let Some(part) = sound_plan(&mut self.sound_plans, &mut self.sound_cfgs, &t.def) {
+                        if let Some(part) = sound_plan(&t.def, false) {
                             parts.push((i, part));
                         }
                     }
@@ -155,7 +186,7 @@ impl Traffic {
             if (*position - listener).length() > 250.0 {
                 continue;
             }
-            let plan = sound_plan(&mut self.sound_plans, &mut self.sound_cfgs, &ty.def);
+            let plan = sound_plan(&ty.def, false);
             if plan.as_ref().is_some_and(|p| p.cfg.sounds.iter().any(|s| s.triggers.iter().any(|t| t.trim().eq_ignore_ascii_case("ev_AI_Horn")))) {
                 continue;
             }
@@ -203,23 +234,24 @@ impl Traffic {
             s.stop_all(audio);
         }
         if self.riding_sounds.is_none() {
-            let cfgs = &mut self.sound_cfgs;
-            let mut load = |def: &omsi_vehicle::Vehicle| {
-                let rel = def.sound.clone().or_else(|| def.sound_ai.clone())?;
-                let path = omsi_cfg::resolve_path(def.dir(), &rel);
-                let cfg = cfgs.entry(path.clone()).or_insert_with(|| omsi_vehicle::SoundCfg::load(&path).map_err(|e| log::warn!("{e}")).ok().map(Arc::new)).clone()?;
-                Some((cfg, path.parent().map(|p| p.to_path_buf()).unwrap_or_default()))
-            };
-            let Some((cfg, dir)) = load(&c.vehicle.ty.def) else { return };
-            let parts: Vec<_> = c.vehicle.trailers.iter().enumerate().filter_map(|(i, t)| load(&t.ty.def).map(|p| (i, p))).collect();
-            if !audio.clips_ready(&omsi_audio::SoundSet::clip_paths(&cfg, &dir)) || !parts.iter().all(|(_, (c, d))| audio.clips_ready(&omsi_audio::SoundSet::clip_paths(c, d))) {
+            let Some(plan) = sound_plan(&c.vehicle.ty.def, true) else { return };
+            let parts: Vec<_> = c
+                .vehicle
+                .trailers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| sound_plan(&t.ty.def, true).map(|p| (i, p)))
+                .collect();
+            if !audio.clips_ready(&plan.clips)
+                || !parts.iter().all(|(_, part)| audio.clips_ready(&part.clips))
+            {
                 return;
             }
             let number = c.vehicle.number();
-            let mut ss = omsi_audio::SoundSet::new(audio, &cfg.chosen_for(&number), &dir);
+            let mut ss = omsi_audio::SoundSet::new(audio, &plan.cfg.chosen_for(&number), &plan.dir);
             ss.master = volume;
-            for (i, (pc, pd)) in &parts {
-                ss.add_part(*i, omsi_audio::SoundSet::new(audio, &pc.chosen_for(&number), pd));
+            for (i, part) in &parts {
+                ss.add_part(*i, omsi_audio::SoundSet::new(audio, &part.cfg.chosen_for(&number), &part.dir));
             }
             self.riding_sounds = Some((id, ss));
         }
@@ -249,6 +281,20 @@ impl Traffic {
 
 #[cfg(test)]
 mod horn_tests {
+    #[test]
+    fn loaded_sound_plan_enumerates_its_clips() {
+        let dir = std::env::temp_dir().join(format!("openomsi_plan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("sound_AI.cfg");
+        std::fs::write(&cfg_path, "[sound]\nengine.wav\n1\n").unwrap();
+
+        let plan = super::load_sound_plan(&cfg_path).unwrap();
+
+        assert_eq!(plan.dir, dir);
+        assert!(!plan.clips.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_ai_bus_honks_with_the_horn_of_its_own_sound_set() {
         let dir = std::env::temp_dir().join(format!("openomsi_horn_{}", std::process::id()));
