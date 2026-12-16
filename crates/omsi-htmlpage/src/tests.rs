@@ -28,6 +28,41 @@ fn scripts_write_variables_back() {
 }
 
 #[test]
+fn coalesced_var_deltas_merge_disjoint_keys_and_keep_latest_value() {
+    let html = "<body><script>window.omsi.update = function (d) { omsi.setVar('a', d.num.a || 0); omsi.setVar('b', d.num.b || 0); };</script></body>";
+    let mut r = EngineRenderer::new(8, 8, html);
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    r.send(move |_| {
+        let _ = busy_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    });
+    busy_rx.recv().unwrap();
+
+    r.set_vars(&[("a".into(), 1.0), ("b".into(), 2.0)], &[]);
+    r.set_vars(&[("a".into(), 3.0)], &[]);
+    r.flush_outbox();
+
+    assert_eq!(r.take_events(), vec![("a".into(), 3.0), ("b".into(), 2.0)]);
+}
+
+#[test]
+fn timers_run_after_inputs_while_worker_is_busy() {
+    let html =
+        "<body><script>setTimeout(function () { omsi.setVar('timer', 1); }, 20);</script></body>";
+    let mut r = EngineRenderer::new(8, 8, html);
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    r.send(move |_| {
+        let _ = busy_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    });
+    busy_rx.recv().unwrap();
+
+    r.set_vars(&[("heartbeat".into(), 1.0)], &[]);
+    r.flush_outbox();
+    assert_eq!(r.take_events(), vec![("timer".into(), 1.0)]);
+}
+
+#[test]
 fn javascript_basics() {
     let html = "<body><p id=o></p><script>var t=0; for (var i=1;i<=4;i++){ if (i==3) continue; t+=i*2; } var f=(a,b)=>a>b?a:b; var o={x:[1,2,3]}; document.getElementById('o').textContent = t + ':' + f(3,9) + ':' + o.x.length + ':' + (7.126).toFixed(2) + ':' + 'ab'.padStart(4,'-') + ':' + Math.max(1,5,2) + ':' + typeof o;</script></body>";
     let r = EngineRenderer::new(8, 8, html);
@@ -1191,6 +1226,35 @@ fn hangul_is_drawn_with_the_fallback_face() {
     assert!(ink("<b>정류장</b>") > 40);
     with_fonts(|reg, _| face_for(reg, false, '가', |_, id, fi| assert!(id.0 != 0 && fi == 1)));
     with_fonts(|reg, _| face_for(reg, false, 'A', |_, _, fi| assert_eq!(fi, 0)));
+}
+
+#[test]
+fn frame_methods_do_not_wait_for_a_busy_page_worker() {
+    let html = "<body><p id=seen></p><script>window.omsi.update = function (d) { omsi.setVar('seen', d.num.door); document.getElementById('seen').textContent = d.num.door; };</script></body>";
+    let mut r = EngineRenderer::new(8, 8, html);
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    r.send(move |_| {
+        let _ = busy_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    });
+    busy_rx.recv().unwrap();
+
+    // Neither input publication nor output polling waits for the worker's current page job.
+    let started = std::time::Instant::now();
+    r.set_vars(&[("door".into(), 1.0)], &[]);
+    let _ = HtmlRenderer::poll_frame(&mut r);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "set_vars/poll_frame blocked for {elapsed:?}"
+    );
+
+    r.flush_outbox();
+    assert_eq!(r.take_events(), vec![("seen".to_string(), 1.0)]);
+    assert!(
+        r.poll_frame().is_some(),
+        "the worker publishes a frame asynchronously"
+    );
 }
 
 /// The pictures are read through omsi-sim's decoder, which the game registers at start:

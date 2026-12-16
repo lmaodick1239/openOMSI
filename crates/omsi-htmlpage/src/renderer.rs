@@ -1,32 +1,118 @@
 //! [`EngineRenderer`]: a page on a thread of its own behind the [`HtmlRenderer`] trait.
 //!
 //! The scripts run in Boa, whose context is not `Send`, so the page (`PageCore`) lives on a
-//! worker thread and every call of the trait is a round trip to it: the caller sends what to do
-//! and waits for the answer. The caller sees what it saw when the page ran on its own thread.
+//! worker thread. Hot renderer methods only update a shared mailbox; they never wait for it.
 
 use super::*;
 use crate::page::PageCore;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
 
+#[cfg(test)]
 type Job = Box<dyn FnOnce(&mut PageCore) + Send>;
+type ApiValue = omsi_sim::vehicle_api::ApiValue;
+
+const MAX_POINTER_EVENTS: usize = 64;
 
 #[derive(Default)]
-struct Outbox {
+struct Outputs {
     events: Vec<(String, f32)>,
     triggers: Vec<String>,
     requests: Vec<omsi_sim::htmltex::HtmlRequest>,
     departure_wants: Vec<String>,
+    frame: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    vars: Option<(Vec<(String, f32)>, Vec<(String, String)>)>,
+    vehicle: Option<ApiValue>,
+    env: Option<ApiValue>,
+    depot: Option<ApiValue>,
+    departures: Option<ApiValue>,
+    asset_dirs: Option<Vec<std::path::PathBuf>>,
+    pointers: VecDeque<(f32, f32, PointerKind)>,
+    outputs: Outputs,
+    started: bool,
+    stopped: bool,
+    #[cfg(test)]
+    barriers: VecDeque<mpsc::Sender<()>>,
+    #[cfg(test)]
+    jobs: VecDeque<Job>,
+}
+
+type Shared = Arc<(Mutex<Mailbox>, Condvar)>;
+
+fn merge_vars(
+    slot: &mut Option<(Vec<(String, f32)>, Vec<(String, String)>)>,
+    num: &[(String, f32)],
+    strs: &[(String, String)],
+) {
+    let (pending_num, pending_strs) = slot.get_or_insert_with(|| (Vec::new(), Vec::new()));
+    for (name, value) in num {
+        if let Some((_, pending)) = pending_num.iter_mut().find(|(key, _)| key == name) {
+            *pending = *value;
+        } else {
+            pending_num.push((name.clone(), *value));
+        }
+    }
+    for (name, value) in strs {
+        if let Some((_, pending)) = pending_strs.iter_mut().find(|(key, _)| key == name) {
+            *pending = value.clone();
+        } else {
+            pending_strs.push((name.clone(), value.clone()));
+        }
+    }
+}
+
+fn publish(core: &mut PageCore, shared: &Shared) {
+    let mut state = core.st.borrow_mut();
+    if let Ok(mut mailbox) = shared.0.lock() {
+        mailbox.outputs.events.append(&mut state.events);
+        mailbox.outputs.triggers.append(&mut state.triggers);
+        mailbox.outputs.requests.append(&mut state.requests);
+        mailbox
+            .outputs
+            .departure_wants
+            .append(&mut state.departure_wants);
+    }
+    drop(state);
+    let generation = core.st.borrow().dom.generation;
+    if core.dirty || generation != core.rendered_gen {
+        core.dirty = false;
+        let frame = core.render();
+        core.rendered_gen = core.st.borrow().dom.generation;
+        if let Ok(mut mailbox) = shared.0.lock() {
+            mailbox.outputs.frame = Some(frame);
+        }
+    }
+}
+
+fn dispatch_pointer(core: &mut PageCore, x: f32, y: f32, kind: PointerKind) {
+    core.clock();
+    let node = core.st.borrow_mut().hit_node(x, y);
+    match kind {
+        PointerKind::Down => {
+            core.pressed = true;
+            core.dispatch(node, "pointerdown", x, y);
+            core.dispatch(node, "mousedown", x, y);
+        }
+        PointerKind::Up => {
+            core.dispatch(node, "pointerup", x, y);
+            core.dispatch(node, "mouseup", x, y);
+            if std::mem::take(&mut core.pressed) {
+                core.dispatch(node, "click", x, y);
+            }
+        }
+        PointerKind::Move => core.dispatch(node, "mousemove", x, y),
+    }
 }
 
 /// The engine as an [`HtmlRenderer`].
 pub struct EngineRenderer {
-    tx: Option<mpsc::Sender<Job>>,
+    shared: Shared,
     worker: Option<std::thread::JoinHandle<()>>,
-    outbox: Arc<Mutex<Outbox>>,
-    started: AtomicBool,
-    sent_seq: AtomicU64,
-    done_seq: Arc<AtomicU64>,
 }
 
 impl EngineRenderer {
@@ -41,297 +127,372 @@ impl EngineRenderer {
         html: &str,
         api: omsi_sim::htmltex::PageApi,
     ) -> EngineRenderer {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let html = html.to_string();
-        let outbox = Arc::new(Mutex::new(Outbox::default()));
-        let outbox_w = Arc::clone(&outbox);
-        let done_seq = Arc::new(AtomicU64::new(0));
-        let done_seq_w = Arc::clone(&done_seq);
         let worker = std::thread::Builder::new()
             .name("html page".into())
-            // (a script's recursion and the layout of a deep page need room)
             .stack_size(32 << 20)
             .spawn(move || {
                 let mut core = PageCore::new(width, height, &html, api);
                 let _ = ready_tx.send(());
-                while let Ok(job) = rx.recv() {
-                    // a script that brings Boa down takes the page with it, not the game
-                    let r =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut core)));
-                    if r.is_err() {
-                        log::warn!("htmltexture: the page stopped after an internal error");
-                        done_seq_w.fetch_add(1, Ordering::Release);
-                        break;
-                    }
-                    // Publish any script-emitted outputs so the main thread can read them
-                    // without extra per-method channel round-trips.
-                    let mut st = core.st.borrow_mut();
-                    if !st.events.is_empty()
-                        || !st.triggers.is_empty()
-                        || !st.requests.is_empty()
-                        || !st.departure_wants.is_empty()
+                loop {
+                    let (mailbox, cv) = (&worker_shared.0, &worker_shared.1);
+                    let mut guard = match mailbox.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while !guard.stopped
+                        && guard.vars.is_none()
+                        && guard.vehicle.is_none()
+                        && guard.env.is_none()
+                        && guard.depot.is_none()
+                        && guard.departures.is_none()
+                        && guard.asset_dirs.is_none()
+                        && guard.pointers.is_empty()
+                        && {
+                            #[cfg(test)]
+                            {
+                                guard.jobs.is_empty() && guard.barriers.is_empty()
+                            }
+                            #[cfg(not(test))]
+                            {
+                                true
+                            }
+                        }
                     {
-                        if let Ok(mut ob) = outbox_w.lock() {
-                            ob.events.append(&mut st.events);
-                            ob.triggers.append(&mut st.triggers);
-                            ob.requests.append(&mut st.requests);
-                            ob.departure_wants.append(&mut st.departure_wants);
+                        let (g, timeout) = match cv.wait_timeout(guard, Duration::from_millis(16)) {
+                            Ok(v) => v,
+                            Err(_) => return,
+                        };
+                        guard = g;
+                        if timeout.timed_out() {
+                            break;
                         }
                     }
-                    drop(st);
-                    done_seq_w.fetch_add(1, Ordering::Release);
+                    if guard.stopped {
+                        break;
+                    }
+                    let vars = guard.vars.take();
+                    let vehicle = guard.vehicle.take();
+                    let env = guard.env.take();
+                    let depot = guard.depot.take();
+                    let departures = guard.departures.take();
+                    let dirs = guard.asset_dirs.take();
+                    let start_page = guard.started;
+                    let pointers = std::mem::take(&mut guard.pointers);
+                    #[cfg(test)]
+                    let input_tick = vars.is_some()
+                        || vehicle.is_some()
+                        || env.is_some()
+                        || depot.is_some()
+                        || departures.is_some()
+                        || dirs.is_some()
+                        || !pointers.is_empty();
+                    #[cfg(test)]
+                    let jobs = std::mem::take(&mut guard.jobs);
+                    #[cfg(test)]
+                    let barriers = std::mem::take(&mut guard.barriers);
+                    #[cfg(test)]
+                    let should_tick = input_tick || (jobs.is_empty() && barriers.is_empty());
+                    #[cfg(not(test))]
+                    let should_tick = true;
+                    drop(guard);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(dirs) = dirs {
+                            let mut st = core.st.borrow_mut();
+                            st.imgs = Arc::new(ImageStore::new(dirs.clone()));
+                            st.dirs = dirs;
+                            st.cache = None;
+                            core.dirty = true;
+                        }
+                        if start_page && !core.started {
+                            core.start();
+                            core.dirty = true;
+                        }
+                        if vars.is_some()
+                            || vehicle.is_some()
+                            || env.is_some()
+                            || depot.is_some()
+                            || departures.is_some()
+                            || !pointers.is_empty()
+                        {
+                            if !core.started {
+                                core.start();
+                                core.dirty = true;
+                            }
+                        }
+                        if let Some(api) = depot {
+                            core.omsi_set("depot", &api);
+                        }
+                        if let Some(api) = env {
+                            if matches!(api, ApiValue::Map(_)) {
+                                core.omsi_merge(&api);
+                            }
+                        }
+                        if let Some(api) = vehicle {
+                            core.omsi_set("vehicle", &api);
+                        }
+                        if let Some(api) = departures {
+                            core.omsi_set("departures", &api);
+                        }
+                        if let Some((num, strs)) = vars {
+                            core.clock();
+                            core.set_vars(&num, &strs);
+                        }
+                        for (x, y, kind) in pointers {
+                            dispatch_pointer(&mut core, x, y, kind);
+                        }
+                        if should_tick && core.started {
+                            core.clock();
+                            if core.run_timers() {
+                                core.dirty = true;
+                            }
+                        }
+                        #[cfg(test)]
+                        for job in jobs {
+                            job(&mut core);
+                        }
+                    }));
+                    if result.is_err() {
+                        log::warn!("htmltexture: the page stopped after an internal error");
+                        if let Ok(mut m) = worker_shared.0.lock() {
+                            m.stopped = true;
+                        }
+                        break;
+                    }
+                    publish(&mut core, &worker_shared);
+                    #[cfg(test)]
+                    for barrier in barriers {
+                        let _ = barrier.send(());
+                    }
                 }
             })
             .ok();
-        let up = worker.is_some() && ready_rx.recv().is_ok();
-        EngineRenderer {
-            tx: up.then_some(tx),
-            worker,
-            outbox,
-            started: AtomicBool::new(false),
-            sent_seq: AtomicU64::new(0),
-            done_seq,
-        }
-    }
-
-    /// Queue `f` on the page's thread without blocking the caller; scripts run first.
-    fn send(&self, f: impl FnOnce(&mut PageCore) + Send + 'static) {
-        self.started.store(true, Ordering::Release);
-        self.send_raw(move |c| {
-            c.start();
-            f(c);
-        });
-    }
-
-    /// Queue `f` on the page's thread without blocking the caller, before scripts have run.
-    fn send_raw(&self, f: impl FnOnce(&mut PageCore) + Send + 'static) {
-        let Some(tx) = self.tx.as_ref() else {
-            return;
-        };
-        self.sent_seq.fetch_add(1, Ordering::Release);
-        let _ = tx.send(Box::new(f));
-    }
-
-    /// Wait until scripts have started and all queued jobs have published to `outbox`.
-    fn flush_outbox(&self) {
-        let started = self.started.load(Ordering::Acquire);
-        if !started || self.done_seq.load(Ordering::Acquire) < self.sent_seq.load(Ordering::Acquire)
-        {
-            if !started {
-                let _ = self.call(|_| ());
-                // Ensure the outbox drain after `call` has published too.
-                let _ = self.call_raw(|_| ());
-            } else {
-                let _ = self.call_raw(|_| ());
+        let ready = worker.is_some() && ready_rx.recv().is_ok();
+        if !ready {
+            if let Ok(mut m) = shared.0.lock() {
+                m.stopped = true;
             }
         }
+        EngineRenderer { shared, worker }
     }
 
-    /// Run `f` on the page's thread and wait for its answer; `None` when the page has stopped.
-    /// The page's scripts have run by then.
-    fn call<R: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut PageCore) -> R + Send + 'static,
-    ) -> Option<R> {
-        self.started.store(true, Ordering::Release);
-        self.call_raw(move |c| {
-            c.start();
-            f(c)
-        })
+    fn notify(&self) {
+        self.shared.1.notify_one();
     }
 
-    /// As `call`, before the scripts have run (telling the page its folders).
-    fn call_raw<R: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut PageCore) -> R + Send + 'static,
-    ) -> Option<R> {
-        let tx = self.tx.as_ref()?;
-        let (rtx, rrx) = mpsc::channel();
-        self.sent_seq.fetch_add(1, Ordering::Release);
-        tx.send(Box::new(move |core| {
-            let _ = rtx.send(f(core));
-        }))
-        .ok()?;
-        rrx.recv().ok()
+    fn set_started(&self) {
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
+        }
     }
 
-    /// The page's time is set directly (the tests move the clock).
+    #[cfg(test)]
+    pub(super) fn send(&self, f: impl FnOnce(&mut PageCore) + Send + 'static) {
+        self.set_started();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.jobs.push_back(Box::new(move |c| {
+                c.start();
+                f(c);
+            }));
+        }
+        self.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn poll_frame_unflushed(&self) -> Option<Vec<u8>> {
+        self.take_output(|o| o.frame.take())
+    }
+
+    #[cfg(test)]
+    pub(super) fn poll_frame(&mut self) -> Option<Vec<u8>> {
+        self.set_started();
+        self.notify();
+        self.flush_outbox();
+        self.poll_frame_unflushed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_outbox(&self) {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
+            m.barriers.push_back(tx);
+        }
+        self.notify();
+        let _ = rx.recv();
+    }
+
+    fn queue_vars(&self, num: &[(String, f32)], strs: &[(String, String)]) {
+        self.set_started();
+        if let Ok(mut m) = self.shared.0.lock() {
+            merge_vars(&mut m.vars, num, strs);
+        }
+        self.notify();
+    }
+
+    fn take_output<T>(&self, take: impl FnOnce(&mut Outputs) -> T) -> T
+    where
+        T: Default,
+    {
+        self.shared
+            .0
+            .lock()
+            .map(|mut m| take(&mut m.outputs))
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_now(&self, t: f64) {
-        self.call(move |c| c.st.borrow_mut().now = t);
+        self.sync(move |c| c.st.borrow_mut().now = t);
     }
-
     #[cfg(test)]
     pub(crate) fn advance_now(&self, dt: f64) {
-        self.call(move |c| c.st.borrow_mut().now += dt);
+        self.sync(move |c| c.st.borrow_mut().now += dt);
     }
-
     #[cfg(test)]
     pub(crate) fn render(&self) -> Vec<u8> {
-        self.call(|c| c.render()).unwrap_or_default()
+        self.sync(|c| c.render()).unwrap_or_default()
     }
-
     #[cfg(test)]
     pub(crate) fn run_timers(&self) -> bool {
-        self.call(|c| c.run_timers()).unwrap_or(false)
+        self.sync(|c| c.run_timers()).unwrap_or(false)
     }
-
     #[cfg(test)]
     pub(crate) fn run_js(&self, src: &str) -> Result<(), String> {
         let src = src.to_string();
-        self.call(move |c| c.eval(&src))
+        self.sync(move |c| c.eval(&src))
             .unwrap_or_else(|| Err("page stopped".into()))
     }
-
     #[cfg(test)]
     pub(crate) fn hit_node(&self, x: f32, y: f32) -> usize {
-        self.call(move |c| c.st.borrow_mut().hit_node(x, y))
+        self.sync(move |c| c.st.borrow_mut().hit_node(x, y))
             .unwrap_or(0)
     }
-
     #[cfg(test)]
     pub(crate) fn by_id(&self, id: &str) -> Option<usize> {
         let id = id.to_string();
-        self.call(move |c| c.st.borrow().dom.by_id(&id)).flatten()
+        self.sync(move |c| c.st.borrow().dom.by_id(&id)).flatten()
     }
-
     #[cfg(test)]
     pub(crate) fn parent_of(&self, n: usize) -> Option<usize> {
-        self.call(move |c| c.st.borrow().dom.nodes[n].parent)
+        self.sync(move |c| c.st.borrow().dom.nodes[n].parent)
             .flatten()
     }
-
     #[cfg(test)]
     pub(crate) fn text_of(&self, id: &str) -> Option<String> {
         let id = id.to_string();
-        self.call(move |c| {
+        self.sync(move |c| {
             let st = c.st.borrow();
             st.dom.by_id(&id).map(|i| st.dom.text_of(i))
         })
         .flatten()
     }
+
+    #[cfg(test)]
+    fn sync<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut PageCore) -> R + Send + 'static,
+    ) -> Option<R> {
+        self.set_started();
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.jobs.push_back(Box::new(move |c| {
+                let _ = tx.send(f(c));
+            }));
+        } else {
+            return None;
+        }
+        self.notify();
+        rx.recv().ok()
+    }
 }
 
 impl Drop for EngineRenderer {
     fn drop(&mut self) {
-        self.tx = None;
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.stopped = true;
+        }
+        self.notify();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
 
 impl HtmlRenderer for EngineRenderer {
     fn set_vars(&mut self, num: &[(String, f32)], strs: &[(String, String)]) {
-        let (num, strs) = (num.to_vec(), strs.to_vec());
-        self.send(move |c| {
-            c.clock();
-            c.set_vars(&num, &strs);
-        });
+        self.queue_vars(num, strs);
     }
-
-    fn set_vehicle(&mut self, api: &omsi_sim::vehicle_api::ApiValue) {
-        let api = api.clone();
-        self.send(move |c| c.omsi_set("vehicle", &api));
+    fn set_vehicle(&mut self, api: &ApiValue) {
+        self.set_started();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.vehicle = Some(api.clone());
+        }
+        self.notify();
     }
-
-    fn set_env(&mut self, env: &omsi_sim::vehicle_api::ApiValue) {
-        let env = env.clone();
-        self.send(move |c| {
-            if matches!(env, omsi_sim::vehicle_api::ApiValue::Map(_)) {
-                c.omsi_merge(&env);
-            }
-        });
+    fn set_env(&mut self, api: &ApiValue) {
+        self.set_started();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.env = Some(api.clone());
+        }
+        self.notify();
     }
-
     fn pointer(&mut self, x: f32, y: f32, kind: PointerKind) {
-        self.send(move |c| {
-            c.clock();
-            let node = c.st.borrow_mut().hit_node(x, y);
-            match kind {
-                PointerKind::Down => {
-                    c.pressed = true;
-                    c.dispatch(node, "pointerdown", x, y);
-                    c.dispatch(node, "mousedown", x, y);
-                }
-                PointerKind::Up => {
-                    c.dispatch(node, "pointerup", x, y);
-                    c.dispatch(node, "mouseup", x, y);
-                    if std::mem::take(&mut c.pressed) {
-                        c.dispatch(node, "click", x, y);
-                    }
-                }
-                PointerKind::Move => c.dispatch(node, "mousemove", x, y),
+        self.set_started();
+        if let Ok(mut m) = self.shared.0.lock() {
+            if m.pointers.len() == MAX_POINTER_EVENTS {
+                m.pointers.pop_front();
             }
-        });
+            m.pointers.push_back((x, y, kind));
+        }
+        self.notify();
     }
-
     fn poll_frame(&mut self) -> Option<Vec<u8>> {
-        self.call(|c| {
-            c.clock();
-            c.run_timers();
-            let generation = c.st.borrow().dom.generation;
-            if !c.dirty && generation == c.rendered_gen {
-                return None;
-            }
-            c.dirty = false;
-            let frame = c.render();
-            c.rendered_gen = c.st.borrow().dom.generation;
-            Some(frame)
-        })
-        .flatten()
+        self.set_started();
+        self.notify();
+        self.take_output(|o| o.frame.take())
     }
-
     fn take_events(&mut self) -> Vec<(String, f32)> {
+        #[cfg(test)]
         self.flush_outbox();
-        self.outbox
-            .lock()
-            .map(|mut ob| std::mem::take(&mut ob.events))
-            .unwrap_or_default()
+        self.take_output(|o| std::mem::take(&mut o.events))
     }
-
     fn take_triggers(&mut self) -> Vec<String> {
+        #[cfg(test)]
         self.flush_outbox();
-        self.outbox
-            .lock()
-            .map(|mut ob| std::mem::take(&mut ob.triggers))
-            .unwrap_or_default()
+        self.take_output(|o| std::mem::take(&mut o.triggers))
     }
-
     fn set_asset_dirs(&mut self, dirs: Vec<std::path::PathBuf>) {
-        self.send_raw(move |c| {
-            let mut st = c.st.borrow_mut();
-            st.imgs = Arc::new(ImageStore::new(dirs.clone()));
-            st.dirs = dirs;
-            st.cache = None;
-            c.dirty = true;
-        });
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.asset_dirs = Some(dirs);
+        }
+        self.notify();
     }
-
-    fn set_depot(&mut self, depot: &omsi_sim::vehicle_api::ApiValue) {
-        let depot = depot.clone();
-        self.send(move |c| c.omsi_set("depot", &depot));
+    fn set_depot(&mut self, api: &ApiValue) {
+        self.set_started();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.depot = Some(api.clone());
+        }
+        self.notify();
     }
-
     fn take_requests(&mut self) -> Vec<omsi_sim::htmltex::HtmlRequest> {
+        #[cfg(test)]
         self.flush_outbox();
-        self.outbox
-            .lock()
-            .map(|mut ob| std::mem::take(&mut ob.requests))
-            .unwrap_or_default()
+        self.take_output(|o| std::mem::take(&mut o.requests))
     }
-
-    fn set_departures(&mut self, departures: &omsi_sim::vehicle_api::ApiValue) {
-        let departures = departures.clone();
-        self.send(move |c| c.omsi_set("departures", &departures));
+    fn set_departures(&mut self, api: &ApiValue) {
+        self.set_started();
+        if let Ok(mut m) = self.shared.0.lock() {
+            m.departures = Some(api.clone());
+        }
+        self.notify();
     }
-
     fn take_departure_wants(&mut self) -> Vec<String> {
+        #[cfg(test)]
         self.flush_outbox();
-        self.outbox
-            .lock()
-            .map(|mut ob| std::mem::take(&mut ob.departure_wants))
-            .unwrap_or_default()
+        self.take_output(|o| std::mem::take(&mut o.departure_wants))
     }
 }
