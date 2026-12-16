@@ -5,9 +5,17 @@ use crate::*;
 
 mod rebuild_options;
 mod transient;
+mod triple;
 mod xr_eye;
 
-/// One single-sampled full-screen pass.
+pub(super) struct PreparedTripleView {
+    plan: Option<(
+        Vec<(usize, f32, bool)>,
+        Vec<(usize, f32, bool)>,
+        passes::DrawPlan,
+    )>,
+}
+
 pub(crate) fn post_pass(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
@@ -590,177 +598,6 @@ impl Renderer {
         self.temporal_window = false;
     }
 
-    /// Three independently culled and shaded physical panels, composited into a
-    /// spanning window. HUD and menu remain in window pixels and are drawn once.
-    pub fn render_triple(
-        &mut self,
-        scene: &mut Scene,
-        target: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        camera: &Camera,
-        lighting: &Lighting,
-        rig: &TripleScreen,
-    ) {
-        self.render_triple_view(scene, target, width, height, camera, lighting, rig, true);
-    }
-
-    fn render_triple_view(
-        &mut self,
-        scene: &mut Scene,
-        target: &wgpu::TextureView,
-        width: u32,
-        height: u32,
-        camera: &Camera,
-        lighting: &Lighting,
-        rig: &TripleScreen,
-        main_view: bool,
-    ) {
-        if width < 3 || height == 0 || self.device_lost().is_some() {
-            return;
-        }
-        self.temporal_forget();
-        let views = rig.views(camera, width, height);
-        // all three panels have the same size: they share the size-keyed targets
-        let pw = panel_width(width);
-        if self.targets.triple_targets.as_ref().map(|t| t.0) != Some((width, height)) {
-            let targets = views
-                .iter()
-                .map(|v| {
-                    let w = pw;
-                    let texture = self.device.tracked_texture(&wgpu::TextureDescriptor {
-                        label: Some("triple screen panel"),
-                        size: wgpu::Extent3d {
-                            width: w,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: self.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    });
-                    let view = texture.create_view(&Default::default());
-                    // (z: where the panel starts in the window, for `fs_panel`)
-                    let params = crate::pipelines::upscale::panel_params(w, height, v.viewport[0]);
-                    let buf = buffer_init(
-                        &self.device,
-                        &self.queue,
-                        Some("triple screen composite"),
-                        bytemuck::cast_slice(&params),
-                        wgpu::BufferUsages::UNIFORM,
-                    );
-                    let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("triple screen composite"),
-                        layout: &self.scale.upscale_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&self.sky.sky_sampler),
-                            },
-                        ],
-                    });
-                    (view, group)
-                })
-                .collect();
-            self.targets.triple_targets = Some(((width, height), targets));
-        }
-        // the HUD is drawn once over the whole window, after the panels: they draw none
-        // (its rect buffers are kept aside, not rebuilt each frame)
-        let overlays = std::mem::take(&mut scene.overlays);
-        let overlay_res = std::mem::take(&mut scene.overlay_res);
-        let env_heading = self.env_heading.replace(Some(camera.yaw));
-        // Centre meters exposure and updates shared lighting once. All panels
-        // then use that same exposure and sun shadow atlas.
-        for (turn, i) in [1, 0, 2].into_iter().enumerate() {
-            let view = self.targets.triple_targets.as_ref().unwrap().1[i].0.clone();
-            self.swap_triple_culling(i);
-            self.render_inner(
-                scene,
-                &view,
-                pw,
-                height,
-                &views[i].camera,
-                lighting,
-                true,
-                None,
-                Some(views[i].projection),
-                turn != 0,
-                main_view,
-            );
-            self.swap_triple_culling(i);
-        }
-        self.env_heading.set(env_heading);
-        scene.overlays = overlays;
-        scene.overlay_res = overlay_res;
-        self.prepare_overlays(scene, width, height);
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("triple screen composite"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("triple screen composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.scale.panel_pipeline);
-            for (i, v) in views.iter().enumerate() {
-                // (the right panel loses its last pixel or two at the window's edge)
-                let [x, y, w, h] = v.viewport;
-                pass.set_scissor_rect(x, y, w.min(width - x), h);
-                pass.set_bind_group(
-                    0,
-                    &self.targets.triple_targets.as_ref().unwrap().1[i].1,
-                    &[],
-                );
-                pass.draw(0..3, 0..1);
-            }
-            pass.set_scissor_rect(0, 0, width, height);
-            pass.set_pipeline(&self.overlay_pipeline_1x);
-            for (_, _, group, _) in &scene.overlay_res {
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..6, 0..1);
-            }
-        }
-        self.queue.submit(Some(encoder.finish()));
-    }
-
-    pub(crate) fn swap_triple_culling(&mut self, panel: usize) {
-        // Visibility and LOD hysteresis belong to one projection. A side panel
-        // must not replace the previous centre view's history each frame.
-        let history = &mut self.history.triple_culling[panel];
-        std::mem::swap(self.history.cull_drawn.get_mut(), &mut history.drawn);
-        std::mem::swap(self.history.object_sizes.get_mut(), &mut history.sizes);
-        std::mem::swap(
-            self.history.object_sizes_scratch.get_mut(),
-            &mut history.scratch,
-        );
-    }
-
     /// Composite the shared game menu and a world-positioned pointer into each eye.
     /// Eye-specific positions make the menu fuse into one virtual panel.
     pub fn render_xr_ui(
@@ -997,6 +834,39 @@ impl Renderer {
         second_eye: bool,
         main_view: bool,
     ) {
+        self.render_inner_planned(
+            scene,
+            target,
+            width,
+            height,
+            camera,
+            lighting,
+            with_overlays,
+            exclude_texture,
+            projection,
+            second_eye,
+            main_view,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inner_planned(
+        &mut self,
+        scene: &mut Scene,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        lighting: &Lighting,
+        with_overlays: bool,
+        exclude_texture: Option<TextureId>,
+        projection: Option<Mat4>,
+        second_eye: bool,
+        main_view: bool,
+        prepared: Option<PreparedTripleView>,
+    ) {
+        let prepared_plan = prepared.and_then(|p| p.plan);
         // the frame's switches from the environment, each read once
         let env = FrameEnv::read();
         if !self.frame_hooks(scene, &env, with_overlays) {
@@ -1048,8 +918,24 @@ impl Renderer {
         let mut shadow_list: Vec<u32> = Vec::new();
         let mut shadow_batches = self.plan_shadow_casters(scene, &f, &sh, &mut shadow_list);
         clock.stage(self, "shadow items", "mirror.shadow items");
-        let visible = self.cull_view(scene, &f, &mut clock);
-        let mut plan = self.batch_draws(scene, &f, &visible, Vec::new());
+        let (visible, mut plan) =
+            if let Some((raw_visible, planned_visible, mut plan)) = prepared_plan {
+                let visible = self.finish_preplanned_cull(scene, &f, &mut clock, raw_visible);
+                debug_assert_eq!(visible, planned_visible);
+                if !plan.has_presurface && f.env.skip_pipe.is_none() {
+                    plan.ground = self.plan_ground(
+                        scene,
+                        &f,
+                        &mut plan.main_batches,
+                        plan.terrain_blends.clone(),
+                    );
+                }
+                (visible, plan)
+            } else {
+                let visible = self.cull_view(scene, &f, &mut clock);
+                let plan = self.batch_draws(scene, &f, &visible, Vec::new());
+                (visible, plan)
+            };
         if plan.ground.active() {
             // (the frame's uniform was written with the flag off: the base is lit from the ground picture)
             let flag = 1.0f32;
@@ -1255,19 +1141,6 @@ impl Renderer {
         Ok((px, depth))
     }
 
-    /// Capture all three physical screen projections, including the shared HUD.
-    pub fn render_triple_to_image(
-        &mut self,
-        scene: &mut Scene,
-        width: u32,
-        height: u32,
-        camera: &Camera,
-        lighting: &Lighting,
-        rig: &TripleScreen,
-    ) -> Result<Vec<u8>> {
-        self.render_image(scene, width, height, camera, lighting, Some(rig))
-    }
-
     pub(crate) fn render_image(
         &mut self,
         scene: &mut Scene,
@@ -1438,6 +1311,13 @@ thread_local! {
 mod upscaler_fallback_tests {
     use super::*;
 
+    #[test]
+    fn triple_planning_and_encoding_share_center_left_right_order() {
+        assert_eq!(TRIPLE_VIEW_ORDER, [1, 0, 2]);
+        let mut sorted = TRIPLE_VIEW_ORDER;
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1, 2]);
+    }
     fn upscaled() -> RenderOptions {
         RenderOptions {
             msaa: 1,

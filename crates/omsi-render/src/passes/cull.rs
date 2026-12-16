@@ -89,6 +89,260 @@ fn mirror_leaves_out(main_view: bool, inside: bool, r: f32, z: f32) -> bool {
     !inside && !main_view && r <= 100.0 && z - r > MIRROR_REACH
 }
 
+/// Copyable inputs for planning one view; scene and history are borrowed separately.
+#[derive(Clone, Copy)]
+pub(crate) struct CullViewParams<'a> {
+    pub(crate) frame: &'a FrameCtx<'a>,
+    pub(crate) max_obj_dist: f32,
+    pub(crate) min_obj_size: f32,
+    pub(crate) shadow_blobs: bool,
+    pub(crate) encoding_pool: Option<&'a rayon::ThreadPool>,
+}
+
+/// Owned hysteresis state for one culling view.
+#[derive(Default)]
+pub(crate) struct CullViewState {
+    pub(crate) drawn: Vec<u64>,
+    pub(crate) object_sizes: hashbrown::HashMap<[u64; 4], f32>,
+    pub(crate) object_sizes_scratch: hashbrown::HashMap<[u64; 4], f32>,
+}
+
+/// Plan visible instances without borrowing a renderer. The scene is only read; history
+/// moves with the view and is updated in place for the next sequential frame.
+pub(crate) fn plan_cull_view(
+    scene: &Scene,
+    params: CullViewParams<'_>,
+    state: &mut CullViewState,
+) -> Vec<(usize, f32, bool)> {
+    let f = params.frame;
+    let (camera, lighting, with_overlays, enhanced_frame) =
+        (f.camera, f.lighting, f.with_overlays, f.enhanced_frame);
+    let debug_cull = f.env.debug_cull;
+    let fr = Frustum::new(f);
+    let Frustum {
+        view,
+        tan_x,
+        tan_y,
+        sec_x,
+        sec_y,
+        fog_far,
+    } = fr;
+    let fov_y = camera.fov_deg.to_radians().max(1e-3);
+    let max_obj_dist = params.max_obj_dist;
+    let min_obj_size = lighting.min_obj_size.max(params.min_obj_size);
+    // (a copy: the culling closures run on the worker pool, the renderer is not shared)
+    let shadow_blobs = params.shadow_blobs;
+    // (instance, distance along the view direction, the camera is inside its bounds)
+    // One thread: a few nanoseconds an instance. Spread over the worker pool the
+    // hand-over cost more than the work (5 ms a frame for 8 500 instances while the
+    // traffic's scripts kept the workers busy).
+    // (the main view's last picture, for the hysteresis; the headset's eyes are main
+    // views too: without their previous draw list small meshes and LODs blinked at
+    // their thresholds while the head turned)
+    let main_view = with_overlays || f.xr_view;
+    let mut drawn_before = if main_view {
+        std::mem::take(&mut state.drawn)
+    } else {
+        Vec::new()
+    };
+    let was_drawn = |i: usize| {
+        drawn_before
+            .get(i / 64)
+            .is_some_and(|w| w & (1u64 << (i % 64)) != 0)
+    };
+    let (mut sizes_before, mut sizes_now) = if main_view {
+        let sizes_before = std::mem::take(&mut state.object_sizes);
+        let mut sizes_now = std::mem::take(&mut state.object_sizes_scratch);
+        sizes_now.clear();
+        (sizes_before, sizes_now)
+    } else {
+        Default::default()
+    };
+    let cull_one = |i: usize, sizes: &mut Vec<([u64; 4], f32)>| -> Option<(usize, f32, bool)> {
+        let inst = &scene.instances[i];
+        let m = &scene.meshes[inst.mesh];
+        if m.ranges.is_empty() || !inst.visible || (inst.mirror_only && main_view) {
+            return None;
+        }
+        if let Some([x0, y0, x1, y1]) = inst.near_only {
+            let c = camera.position;
+            if c.x < x0 || c.x > x1 || c.y < y0 || c.y > y1 {
+                return None;
+            }
+        }
+        // OMSI's `[isshadow]` shadow blobs, switched off (see `RenderOptions::shadow_blobs`)
+        if inst.blob && !shadow_blobs {
+            return None;
+        }
+        let (c, r) = Renderer::bounding_sphere(scene, inst);
+        let v = view.transform_point3(c);
+        let z = -v.z; // distance along the view direction
+        // camera inside the sphere: drawn whatever the frustum says, but the
+        // object's LOD still chooses (all levels of a building stood in at once)
+        let inside = v.length_squared() <= r * r;
+        if !inside && z + r < camera.near {
+            return None;
+        }
+        // (the enhanced sky is not the fog's colour below the horizon: ground
+        // left out for the fog let it show through, road-shaped holes in the
+        // terrain seen from above, so the ground is always drawn there)
+        if !inside && z - r > fog_far && !(enhanced_frame && (inst.surface || r > 100.0)) {
+            return None;
+        }
+        if mirror_leaves_out(main_view, inside, r, z) {
+            return None;
+        }
+        if !inside && (v.x.abs() > z * tan_x + r * sec_x || v.y.abs() > z * tan_y + r * sec_y) {
+            return None;
+        }
+        // The screen size: the diameter over the distance to the camera (not the
+        // depth along the view: that is largest in the middle of the picture, so
+        // a pole looked at straight on shrank below the limit and vanished while
+        // it stayed at the edge), as a share of the vertical field of view -
+        // of the whole object when the mesh belongs to one (see
+        // `set_object_culling`), else of the mesh alone. Surfaces and terrain
+        // are never dropped for it. A camera inside the object's sphere gets no
+        // size of its own either (OMSI has none, `object_screen_size`): taken as
+        // endless there, it held the top level of a backdrop whose picture
+        // stands a kilometre from its origin - ProjektKameniste's hills, a flat
+        // photograph meant for afar, stood blurred across the road as one drove
+        // up to it instead of giving way to the map's own hills.
+        let size = if inst.object_radius > 0.0 {
+            let scale = Renderer::instance_scale(scene, inst);
+            let radius = inst.object_radius * scale;
+            let ov = view.transform_point3((inst.origin - scene.render_origin).as_vec3());
+            let (od, oz) = (ov.length(), -ov.z);
+            // performance_maxObjDist, by the distance and by the depth
+            let reach = if was_drawn(i) {
+                max_obj_dist * 1.05
+            } else {
+                max_obj_dist
+            };
+            if !inst.any_distance
+                && max_obj_dist > 0.0
+                && (od > radius + reach || oz - radius > reach)
+            {
+                return None;
+            }
+            // one size for the whole object, held while it moves less than
+            // 6 % (the view's jitter); every mesh and level of it computes
+            // the same key and the same size, so they decide alike
+            let key = [
+                inst.origin.x.to_bits(),
+                inst.origin.y.to_bits(),
+                inst.origin.z.to_bits(),
+                radius.to_bits() as u64,
+            ];
+            let fresh = object_screen_size(radius, od, fov_y);
+            let size = match sizes_before.get(&key) {
+                Some(&last) if fresh > last * 0.94 && fresh < last * 1.06 => last,
+                _ => fresh,
+            };
+            if main_view {
+                sizes.push((key, size));
+            }
+            size
+        } else if m.bounds_radius > 0.0 {
+            object_screen_size(r, v.length(), fov_y)
+        } else {
+            f32::MAX
+        };
+        // `OMSI_DEBUG_CULL`: what near and in the picture is left out, and why
+        let near_dbg =
+            debug_cull && with_overlays && (inst.origin - camera.position).length() < 150.0;
+        // (an object's size is held already; a lone mesh's is not)
+        let keep = if was_drawn(i) && inst.object_radius <= 0.0 {
+            0.85
+        } else {
+            1.0
+        };
+        if !inst.surface && size < min_obj_size * inst.detail * keep {
+            if near_dbg {
+                log::info!(
+                    "cull: instance {i} mesh {} at {:.0} m: size {size:.4} < {:.4} (radius {:.1}, detail {})",
+                    inst.mesh,
+                    (inst.origin - camera.position).length(),
+                    min_obj_size * inst.detail,
+                    inst.object_radius,
+                    inst.detail
+                );
+            }
+            return None;
+        }
+        // (the top level runs to f32::MAX: `>=` against it left out both levels of
+        // every object one stood next to - the parked cars, lamps and houses that
+        // vanished close by)
+        if (inst.lod.0 > 0.0 || inst.lod.1 < f32::MAX)
+            && (size < inst.lod.0 || (inst.lod.1 < f32::MAX && size >= inst.lod.1))
+        {
+            if near_dbg && size < inst.lod.0 {
+                log::info!(
+                    "cull: instance {i} mesh {} at {:.0} m: lod {:.4}..{:.4}, size {size:.4}",
+                    inst.mesh,
+                    (inst.origin - camera.position).length(),
+                    inst.lod.0,
+                    inst.lod.1
+                );
+            }
+            return None;
+        }
+        Some((i, z, inside))
+    };
+    let n = scene.instances.len();
+    let parts = instance_parts(params.encoding_pool, n);
+    let chunk = n.div_ceil(parts).div_ceil(CULL_BLOCK) * CULL_BLOCK;
+    let blocks = Renderer::cull_blocks(scene);
+    let block_seen = |b: usize| {
+        let Some(bl) = blocks.as_ref() else {
+            return true;
+        };
+        let (c, r) = bl[b];
+        let v = view.transform_point3(c);
+        let z = -v.z;
+        if v.length_squared() <= r * r {
+            return true;
+        }
+        !(z + r < camera.near
+            || (!enhanced_frame && z - r > fog_far)
+            || v.x.abs() > z * tan_x + r * sec_x
+            || v.y.abs() > z * tan_y + r * sec_y)
+    };
+    let (mut visible, mut found): (Vec<(usize, f32, bool)>, Vec<([u64; 4], f32)>) =
+        (Vec::new(), Vec::new());
+    for (v, sizes) in run_parts(params.encoding_pool, parts, |p| {
+        let mut sizes = Vec::new();
+        let mut v = Vec::new();
+        let end = ((p + 1) * chunk).min(n);
+        let mut b = p * chunk;
+        while b < end {
+            let next = (b + CULL_BLOCK).min(end);
+            if block_seen(b / CULL_BLOCK) {
+                v.extend((b..next).filter_map(|i| cull_one(i, &mut sizes)));
+            }
+            b = next;
+        }
+        (v, sizes)
+    }) {
+        visible.extend(v);
+        found.extend(sizes);
+    }
+    if main_view {
+        sizes_now.extend(found);
+        state.object_sizes = sizes_now;
+        sizes_before.clear();
+        state.object_sizes_scratch = sizes_before;
+    }
+    if main_view {
+        drawn_before.resize(scene.instances.len().div_ceil(64), 0);
+        drawn_before.fill(0);
+        for &(i, _, _) in &visible {
+            drawn_before[i / 64] |= 1u64 << (i % 64);
+        }
+        state.drawn = drawn_before;
+    }
+    visible
+}
+
 impl Renderer {
     /// The instances the camera sees: (instance, distance along the view direction, the
     /// camera is inside its bounds).
@@ -98,237 +352,74 @@ impl Renderer {
         f: &FrameCtx,
         clock: &mut StageClock,
     ) -> Vec<(usize, f32, bool)> {
-        let (camera, lighting, with_overlays, enhanced_frame) =
-            (f.camera, f.lighting, f.with_overlays, f.enhanced_frame);
-        let debug_cull = f.env.debug_cull;
         let fr = Frustum::new(f);
-        let Frustum {
-            view,
-            tan_x,
-            tan_y,
-            sec_x,
-            sec_y,
-            fog_far,
-        } = fr;
         self.debug_cull_dump(scene, f, &fr);
-        let fov_y = camera.fov_deg.to_radians().max(1e-3);
-        let max_obj_dist = self.options.max_obj_dist;
-        let min_obj_size = lighting.min_obj_size.max(self.options.min_obj_size);
-        // (a copy: the culling closures run on the worker pool, the renderer is not shared)
-        let shadow_blobs = self.shadow_blobs;
-        // (instance, distance along the view direction, the camera is inside its bounds)
-        // One thread: a few nanoseconds an instance. Spread over the worker pool the
-        // hand-over cost more than the work (5 ms a frame for 8 500 instances while the
-        // traffic's scripts kept the workers busy).
-        // (the main view's last picture, for the hysteresis; the headset's eyes are main
-        // views too: without their previous draw list small meshes and LODs blinked at
-        // their thresholds while the head turned)
-        let main_view = with_overlays || f.xr_view;
-        let mut drawn_before = if main_view {
-            std::mem::take(&mut *self.history.cull_drawn.borrow_mut())
+        let main_view = f.with_overlays || f.xr_view;
+        let mut state = if main_view {
+            CullViewState {
+                drawn: std::mem::take(&mut *self.history.cull_drawn.borrow_mut()),
+                object_sizes: std::mem::take(&mut *self.history.object_sizes.borrow_mut()),
+                object_sizes_scratch: std::mem::take(
+                    &mut *self.history.object_sizes_scratch.borrow_mut(),
+                ),
+            }
         } else {
-            Vec::new()
+            CullViewState::default()
         };
-        let was_drawn = |i: usize| {
-            drawn_before
-                .get(i / 64)
-                .is_some_and(|w| w & (1u64 << (i % 64)) != 0)
+        let params = CullViewParams {
+            frame: f,
+            max_obj_dist: self.options.max_obj_dist,
+            min_obj_size: self.options.min_obj_size,
+            shadow_blobs: self.shadow_blobs,
+            encoding_pool: self.encoding_pool.as_ref(),
         };
-        let (mut sizes_before, mut sizes_now) = if main_view {
-            let sizes_before = std::mem::take(&mut *self.history.object_sizes.borrow_mut());
-            let mut sizes_now =
-                std::mem::take(&mut *self.history.object_sizes_scratch.borrow_mut());
-            sizes_now.clear();
-            (sizes_before, sizes_now)
-        } else {
-            Default::default()
-        };
-        let cull_one = |i: usize, sizes: &mut Vec<([u64; 4], f32)>| -> Option<(usize, f32, bool)> {
-            let inst = &scene.instances[i];
-            let m = &scene.meshes[inst.mesh];
-            if m.ranges.is_empty() || !inst.visible || (inst.mirror_only && main_view) {
-                return None;
-            }
-            if let Some([x0, y0, x1, y1]) = inst.near_only {
-                let c = camera.position;
-                if c.x < x0 || c.x > x1 || c.y < y0 || c.y > y1 {
-                    return None;
-                }
-            }
-            // OMSI's `[isshadow]` shadow blobs, switched off (see `RenderOptions::shadow_blobs`)
-            if inst.blob && !shadow_blobs {
-                return None;
-            }
-            let (c, r) = Self::bounding_sphere(scene, inst);
-            let v = view.transform_point3(c);
-            let z = -v.z; // distance along the view direction
-            // camera inside the sphere: drawn whatever the frustum says, but the
-            // object's LOD still chooses (all levels of a building stood in at once)
-            let inside = v.length_squared() <= r * r;
-            if !inside && z + r < camera.near {
-                return None;
-            }
-            // (the enhanced sky is not the fog's colour below the horizon: ground
-            // left out for the fog let it show through, road-shaped holes in the
-            // terrain seen from above, so the ground is always drawn there)
-            if !inside && z - r > fog_far && !(enhanced_frame && (inst.surface || r > 100.0)) {
-                return None;
-            }
-            if mirror_leaves_out(main_view, inside, r, z) {
-                return None;
-            }
-            if !inside && (v.x.abs() > z * tan_x + r * sec_x || v.y.abs() > z * tan_y + r * sec_y) {
-                return None;
-            }
-            // The screen size: the diameter over the distance to the camera (not the
-            // depth along the view: that is largest in the middle of the picture, so
-            // a pole looked at straight on shrank below the limit and vanished while
-            // it stayed at the edge), as a share of the vertical field of view -
-            // of the whole object when the mesh belongs to one (see
-            // `set_object_culling`), else of the mesh alone. Surfaces and terrain
-            // are never dropped for it. A camera inside the object's sphere gets no
-            // size of its own either (OMSI has none, `object_screen_size`): taken as
-            // endless there, it held the top level of a backdrop whose picture
-            // stands a kilometre from its origin - ProjektKameniste's hills, a flat
-            // photograph meant for afar, stood blurred across the road as one drove
-            // up to it instead of giving way to the map's own hills.
-            let size = if inst.object_radius > 0.0 {
-                let scale = Self::instance_scale(scene, inst);
-                let radius = inst.object_radius * scale;
-                let ov = view.transform_point3((inst.origin - scene.render_origin).as_vec3());
-                let (od, oz) = (ov.length(), -ov.z);
-                // performance_maxObjDist, by the distance and by the depth
-                let reach = if was_drawn(i) {
-                    max_obj_dist * 1.05
-                } else {
-                    max_obj_dist
-                };
-                if !inst.any_distance
-                    && max_obj_dist > 0.0
-                    && (od > radius + reach || oz - radius > reach)
-                {
-                    return None;
-                }
-                // one size for the whole object, held while it moves less than
-                // 6 % (the view's jitter); every mesh and level of it computes
-                // the same key and the same size, so they decide alike
-                let key = [
-                    inst.origin.x.to_bits(),
-                    inst.origin.y.to_bits(),
-                    inst.origin.z.to_bits(),
-                    radius.to_bits() as u64,
-                ];
-                let fresh = object_screen_size(radius, od, fov_y);
-                let size = match sizes_before.get(&key) {
-                    Some(&last) if fresh > last * 0.94 && fresh < last * 1.06 => last,
-                    _ => fresh,
-                };
-                if main_view {
-                    sizes.push((key, size));
-                }
-                size
-            } else if m.bounds_radius > 0.0 {
-                object_screen_size(r, v.length(), fov_y)
-            } else {
-                f32::MAX
-            };
-            // `OMSI_DEBUG_CULL`: what near and in the picture is left out, and why
-            let near_dbg =
-                debug_cull && with_overlays && (inst.origin - camera.position).length() < 150.0;
-            // (an object's size is held already; a lone mesh's is not)
-            let keep = if was_drawn(i) && inst.object_radius <= 0.0 {
-                0.85
-            } else {
-                1.0
-            };
-            if !inst.surface && size < min_obj_size * inst.detail * keep {
-                if near_dbg {
-                    log::info!(
-                        "cull: instance {i} mesh {} at {:.0} m: size {size:.4} < {:.4} (radius {:.1}, detail {})",
-                        inst.mesh,
-                        (inst.origin - camera.position).length(),
-                        min_obj_size * inst.detail,
-                        inst.object_radius,
-                        inst.detail
-                    );
-                }
-                return None;
-            }
-            // (the top level runs to f32::MAX: `>=` against it left out both levels of
-            // every object one stood next to - the parked cars, lamps and houses that
-            // vanished close by)
-            if (inst.lod.0 > 0.0 || inst.lod.1 < f32::MAX)
-                && (size < inst.lod.0 || (inst.lod.1 < f32::MAX && size >= inst.lod.1))
-            {
-                if near_dbg && size < inst.lod.0 {
-                    log::info!(
-                        "cull: instance {i} mesh {} at {:.0} m: lod {:.4}..{:.4}, size {size:.4}",
-                        inst.mesh,
-                        (inst.origin - camera.position).length(),
-                        inst.lod.0,
-                        inst.lod.1
-                    );
-                }
-                return None;
-            }
-            Some((i, z, inside))
-        };
-        let n = scene.instances.len();
-        let parts = instance_parts(self.encoding_pool.as_ref(), n);
-        let chunk = n.div_ceil(parts).div_ceil(CULL_BLOCK) * CULL_BLOCK;
-        let blocks = Self::cull_blocks(scene);
-        let block_seen = |b: usize| {
-            let Some(bl) = blocks.as_ref() else {
-                return true;
-            };
-            let (c, r) = bl[b];
-            let v = view.transform_point3(c);
-            let z = -v.z;
-            if v.length_squared() <= r * r {
-                return true;
-            }
-            !(z + r < camera.near
-                || (!enhanced_frame && z - r > fog_far)
-                || v.x.abs() > z * tan_x + r * sec_x
-                || v.y.abs() > z * tan_y + r * sec_y)
-        };
-        let (mut visible, mut found): (Vec<(usize, f32, bool)>, Vec<([u64; 4], f32)>) =
-            (Vec::new(), Vec::new());
-        for (v, sizes) in run_parts(self.encoding_pool.as_ref(), parts, |p| {
-            let mut sizes = Vec::new();
-            let mut v = Vec::new();
-            let end = ((p + 1) * chunk).min(n);
-            let mut b = p * chunk;
-            while b < end {
-                let next = (b + CULL_BLOCK).min(end);
-                if block_seen(b / CULL_BLOCK) {
-                    v.extend((b..next).filter_map(|i| cull_one(i, &mut sizes)));
-                }
-                b = next;
-            }
-            (v, sizes)
-        }) {
-            visible.extend(v);
-            found.extend(sizes);
-        }
+        let visible = plan_cull_view(scene, params, &mut state);
         if main_view {
-            sizes_now.extend(found);
-            *self.history.object_sizes.borrow_mut() = sizes_now;
-            sizes_before.clear();
-            *self.history.object_sizes_scratch.borrow_mut() = sizes_before;
-        }
-        if main_view {
-            drawn_before.resize(scene.instances.len().div_ceil(64), 0);
-            drawn_before.fill(0);
-            for &(i, _, _) in &visible {
-                drawn_before[i / 64] |= 1u64 << (i % 64);
-            }
-            *self.history.cull_drawn.borrow_mut() = drawn_before;
+            *self.history.cull_drawn.borrow_mut() = state.drawn;
+            *self.history.object_sizes.borrow_mut() = state.object_sizes;
+            *self.history.object_sizes_scratch.borrow_mut() = state.object_sizes_scratch;
         }
         self.debug_flicker(scene, f, &fr, &visible);
         clock.stage(self, "cull", "mirror.cull");
         let only_surfaces = f.env.only_surfaces;
         let visible: Vec<(usize, f32, bool)> = if only_surfaces {
+            visible
+                .into_iter()
+                .filter(|(i, _, _)| scene.instances[*i].surface)
+                .collect()
+        } else {
+            visible
+        };
+        if f.env.debug_draws {
+            let surf = scene.instances.iter().filter(|i| i.surface).count();
+            let vis_surf = visible
+                .iter()
+                .filter(|(i, _, _)| scene.instances[*i].surface)
+                .count();
+            log::info!(
+                "draw: {} instances ({} surface), {} visible ({} surface)",
+                scene.instances.len(),
+                surf,
+                visible.len(),
+                vis_surf
+            );
+        }
+        visible
+    }
+
+    /// Apply the owner-thread diagnostics and filters after renderer-free culling.
+    pub(crate) fn finish_preplanned_cull(
+        &self,
+        scene: &Scene,
+        f: &FrameCtx,
+        clock: &mut StageClock,
+        visible: Vec<(usize, f32, bool)>,
+    ) -> Vec<(usize, f32, bool)> {
+        let fr = Frustum::new(f);
+        self.debug_cull_dump(scene, f, &fr);
+        self.debug_flicker(scene, f, &fr, &visible);
+        clock.stage(self, "cull", "mirror.cull");
+        let visible: Vec<_> = if f.env.only_surfaces {
             visible
                 .into_iter()
                 .filter(|(i, _, _)| scene.instances[*i].surface)
@@ -371,7 +462,7 @@ impl Renderer {
                     continue;
                 }
                 let m = &scene.meshes[inst.mesh];
-                let (c, _) = Self::bounding_sphere(scene, inst);
+                let (c, _) = Renderer::bounding_sphere(scene, inst);
                 let v = view.transform_point3(c);
                 log::info!(
                     "cull {i}: mesh {} r {:.2} centre {:?} origin {:?} view {:?} visible {} lod {:?} tan ({tan_x:.2}, {tan_y:.2}) fog {fog_far:.0} surface {} decal {} casts {} phase {:?} source {:?}",
@@ -419,7 +510,7 @@ impl Renderer {
                 if m.ranges.is_empty() || !inst.visible || inst.surface {
                     continue;
                 }
-                let (c, r) = Self::bounding_sphere(scene, inst);
+                let (c, r) = Renderer::bounding_sphere(scene, inst);
                 let v = view.transform_point3(c);
                 let z = -v.z;
                 if v.length() > 150.0

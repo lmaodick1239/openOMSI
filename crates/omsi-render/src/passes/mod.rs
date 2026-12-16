@@ -5,6 +5,7 @@
 use super::*;
 
 pub(crate) mod batch;
+pub(crate) use cull::{plan_cull_view, CullViewParams, CullViewState};
 mod cull;
 mod effects;
 mod ground;
