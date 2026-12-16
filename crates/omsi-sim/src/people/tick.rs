@@ -3,6 +3,10 @@
 
 use super::*;
 
+thread_local! {
+    static ANIMATE_FOOTFALLS: std::cell::RefCell<Vec<Option<Footfall>>> = std::cell::RefCell::new(Vec::new());
+}
+
 impl PeopleSim {
     /// What follows the step and the drawing of what it did (omsi-app's `Humans::tick`
     /// runs `tick_inner`, then the view, then this): the slow ticks logged, the checks and
@@ -346,17 +350,20 @@ impl PeopleSim {
     pub fn animate(&mut self, dt: f32, world: &dyn World, buses: &[BusNow], bus_ix: &HashMap<BusId, usize>) {
         let dt_ms = dt * 1000.0;
         for i in 0..self.people.len() {
-            if let Some(pp) = self.people[i].puppet {
-                if pp.mode == PuppetMode::Avatar {
-                    self.animate_avatar(i, dt, world, buses, bus_ix);
-                }
+            if self.people[i].puppet.is_some_and(|p| p.mode == PuppetMode::Avatar) {
+                self.animate_avatar(i, dt, world, buses, bus_ix);
+            }
+        }
+
+        let person_count = self.people.len();
+        let mut jobs = Vec::with_capacity(person_count);
+        for (i, p) in self.people.iter_mut().enumerate() {
+            if p.puppet.is_some() {
                 continue;
             }
-            let p = &self.people[i];
             let (input, footstep) = match &p.state {
                 State::Pax(x) => {
                     let bn = x.inside.and_then(|b| bus_ix.get(&b).map(|k| &buses[*k]));
-                    // a point of the bus in the person's own frame, Direct3D's axes
                     let own = |q: Vec3| -> Vec3 {
                         let v = q.as_dvec3() - x.pos;
                         let (s, c) = x.yaw.sin_cos();
@@ -373,42 +380,32 @@ impl PeopleSim {
                         (Some(k), Some(b)) => b.cabin.step_packs.get(k).cloned().map(|pk| (b.id, pk)),
                         _ => None,
                     };
-                    (
-                        AnimInput {
-                            kind,
-                            speed: x.speed,
-                            moved: x.moved,
-                            room_height: x.room,
-                            seat_height: x.seat_h,
-                            reach,
-                            look,
-                            smooth: x.smooth,
-                            dt_ms,
-                        },
-                        pack,
-                    )
+                    (AnimInput { kind, speed: x.speed, moved: x.moved, room_height: x.room, seat_height: x.seat_h, reach, look, smooth: x.smooth, dt_ms }, pack)
                 }
                 _ => {
                     let v = p.vel.length() as f32;
-                    (
-                        AnimInput {
-                            kind: if v > 0.05 { 1 } else { 0 },
-                            speed: v,
-                            moved: v * dt,
-                            room_height: pax::OUTSIDE_ROOM,
-                            dt_ms,
-                            ..Default::default()
-                        },
-                        None,
-                    )
+                    (AnimInput { kind: if v > 0.05 { 1 } else { 0 }, speed: v, moved: v * dt, room_height: pax::OUTSIDE_ROOM, dt_ms, ..Default::default() }, None)
                 }
             };
-            let p = &mut self.people[i];
-            let ev = p.anim.advance(&p.ty.omsi, &input);
-            // a foot down inside a vehicle: the link's step sound (outside there are none)
-            if let (true, Some((bus, pack))) = (ev.step, footstep) {
-                self.footfalls.push(Footfall { position: p.position, inside: true, own_bus: bus == BusId::Player, pack: Some(pack) });
-            }
+            jobs.push((i, &mut p.anim, &p.ty.omsi, input, footstep, p.position, None::<Footfall>));
         }
+        let helpers = if jobs.len() >= 32 { rayon::current_num_threads().saturating_sub(1) } else { 0 };
+        omsi_cfg::par::frame_each_chunked(&mut jobs, helpers, 4, |(_, anim, rig, input, footstep, position, footfall)| {
+            let ev = anim.advance(rig, input);
+            *footfall = if ev.step {
+                footstep.as_ref().map(|(bus, pack)| Footfall { position: *position, inside: true, own_bus: *bus == BusId::Player, pack: Some(pack.clone()) })
+            } else {
+                None
+            };
+        });
+        ANIMATE_FOOTFALLS.with(|scratch| {
+            let mut footfalls = scratch.borrow_mut();
+            footfalls.clear();
+            footfalls.resize_with(person_count, || None);
+            for (i, _, _, _, _, _, footfall) in jobs {
+                footfalls[i] = footfall;
+            }
+            self.footfalls.extend(footfalls.iter_mut().filter_map(Option::take));
+        });
     }
 }

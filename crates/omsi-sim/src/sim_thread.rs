@@ -175,6 +175,21 @@ pub struct PeopleStepped {
 }
 
 /// What one job takes to the sim thread and brings back.
+/// Read-only traffic access shared by the final people and scenery jobs. Those jobs only
+/// inspect traffic/network data; neither mutates traffic or touches embedded renderers.
+#[derive(Clone, Copy)]
+struct ReadOnlyTraffic<'a>(*const TrafficSim, std::marker::PhantomData<&'a TrafficSim>);
+// SAFETY: the final concurrent jobs only call read-only traffic APIs and neither writes nor
+// accesses renderer state. The traffic owner remains alive until rayon::join has completed.
+unsafe impl Send for ReadOnlyTraffic<'_> {}
+unsafe impl Sync for ReadOnlyTraffic<'_> {}
+impl<'a> ReadOnlyTraffic<'a> {
+    fn get(self) -> Option<&'a TrafficSim> {
+        // SAFETY: the pointer is borrowed from SimJob and join completes before it is dropped.
+        unsafe { self.0.as_ref() }
+    }
+}
+
 #[derive(Default)]
 struct SimJob {
     traffic: Option<(Box<TrafficSim>, Vec<OwedStep>)>,
@@ -208,28 +223,67 @@ impl SimJob {
             }
             let after_traffic = Instant::now();
             self.traffic_secs += (after_traffic - t).as_secs_f64();
-            if let Some((people, owed, took)) = self.people.as_mut() {
-                if let Some(owed) = owed.get(k) {
-                    people.tick_stages.clear();
-                    let traffic = self.traffic.as_ref().map(|(sim, _)| &**sim);
-                    *took |= people.tick_inner(owed.dt, &*owed.world, owed.bus.as_ref(), traffic);
+            let final_people_tick = self
+                .people
+                .as_ref()
+                .is_some_and(|(_, owed, _)| k + 1 == owed.len());
+            if !final_people_tick {
+                if let Some((people, owed, took)) = self.people.as_mut() {
+                    if let Some(owed) = owed.get(k) {
+                        people.tick_stages.clear();
+                        let traffic = self.traffic.as_ref().map(|(sim, _)| &**sim);
+                        *took |=
+                            people.tick_inner(owed.dt, &*owed.world, owed.bus.as_ref(), traffic);
+                    }
                 }
+                self.people_secs += after_traffic.elapsed().as_secs_f64();
             }
-            self.people_secs += after_traffic.elapsed().as_secs_f64();
         }
-        let mid = Instant::now();
-        if let Some((state, step)) = self.scenery.take() {
-            let mut state = state;
-            let traffic = self.traffic.as_ref().map(|(sim, _)| &**sim);
-            let phase = |c: usize, li: usize| {
-                traffic
-                    .map(|t| t.light_vars(c, li))
-                    .unwrap_or((crate::traffic::UNLINKED_PHASE as f32, 0.0))
-            };
-            step(&mut state, &phase);
-            self.scenery = Some((state, Box::new(|_, _| {})));
+        let traffic = ReadOnlyTraffic(
+            self.traffic
+                .as_ref()
+                .map_or(std::ptr::null(), |(sim, _)| &**sim),
+            std::marker::PhantomData,
+        );
+        let final_people = self
+            .people
+            .as_mut()
+            .and_then(|(people, owed, took)| owed.last().map(|o| (people, o, took)));
+        let scenery = self.scenery.take();
+        let ((final_people, people_secs), (scenery, scenery_secs)) = rayon::join(
+            || {
+                let start = Instant::now();
+                let mut result = final_people;
+                if let Some((people, owed, took)) = result.as_mut() {
+                    people.tick_stages.clear();
+                    **took |=
+                        people.tick_inner(owed.dt, &*owed.world, owed.bus.as_ref(), traffic.get());
+                }
+                (result, start.elapsed().as_secs_f64())
+            },
+            || {
+                let start = Instant::now();
+                let result = scenery.map(|(mut state, step)| {
+                    let phase = |c: usize, li: usize| {
+                        traffic
+                            .get()
+                            .map(|t| t.light_vars(c, li))
+                            .unwrap_or((crate::traffic::UNLINKED_PHASE as f32, 0.0))
+                    };
+                    step(&mut state, &phase);
+                    (
+                        state,
+                        Box::new(|_: &mut SceneryState, _: PhaseOf<'_>| {}) as ScenerySteps,
+                    )
+                });
+                (result, start.elapsed().as_secs_f64())
+            },
+        );
+        if final_people.is_some() {
+            self.people_secs += people_secs;
         }
-        self.scenery_secs = mid.elapsed().as_secs_f64();
+        self.scenery = scenery;
+        self.scenery_secs += scenery_secs;
     }
 }
 

@@ -234,10 +234,19 @@ pub fn step(walkers: &mut [Walker], blocks: &[Block], params: &CrowdParams, dt: 
         )
     };
     let reach = (params.sense / CELL).ceil() as i32;
-    let mut new_vel = vec![DVec2::ZERO; walkers.len()];
-    for (i, me) in walkers.iter().enumerate() {
+    let walker_snapshot = walkers.to_vec();
+    let mut force_slots: Vec<(usize, DVec2)> =
+        (0..walkers.len()).map(|i| (i, DVec2::ZERO)).collect();
+    let helpers = if walkers.len() >= 48 {
+        rayon::current_num_threads().saturating_sub(1)
+    } else {
+        0
+    };
+    omsi_cfg::par::frame_each_chunked(&mut force_slots, helpers, 8, |slot| {
+        let i = slot.0;
+        let me = &walker_snapshot[i];
         if me.fixed {
-            continue;
+            return;
         }
         let mut force = (me.want - me.vel) / params.relax;
         let mut avoid = DVec2::ZERO;
@@ -252,12 +261,11 @@ pub fn step(walkers: &mut [Walker], blocks: &[Block], params: &CrowdParams, dt: 
                         if j == i {
                             continue;
                         }
-                        let o = &walkers[j];
+                        let o = &walker_snapshot[j];
                         let d = o.pos - me.pos;
                         if d.length_squared() > params.sense * params.sense {
                             continue;
                         }
-                        // nobody minds the people behind them
                         if d.dot(me.want) < 0.0 && d.length() > me.radius + o.radius + 0.1 {
                             continue;
                         }
@@ -276,35 +284,31 @@ pub fn step(walkers: &mut [Walker], blocks: &[Block], params: &CrowdParams, dt: 
                         continue;
                     }
                     let (q, inside) = b.closest_with_axes(r, f, me.pos);
-                    if inside {
-                        continue;
+                    if !inside {
+                        avoid += ttc_force(params, me.pos, me.vel, q, b.vel, me.radius + 0.05);
                     }
-                    avoid += ttc_force(params, me.pos, me.vel, q, b.vel, me.radius + 0.05);
                 }
             }
         }
-        // Straight at somebody the force only brakes, and two people stop nose to nose:
-        // a walker then steps to the right, as people do.
         let wl = me.want.length();
         let al = avoid.length();
         if wl > 0.1 && al > 1e-3 && avoid.dot(me.want) < -0.9 * wl * al {
             avoid += DVec2::new(me.want.y, -me.want.x) / wl * al * 0.5;
         }
-        // somebody who stands still only makes a little room
         force += avoid * me.give.clamp(0.0, 1.0);
         let len = force.length();
         if len > params.max_accel {
             force *= params.max_accel / len;
         }
         let mut v = me.vel + force * dt;
-        // a walker never goes much faster than it wants to; a standing person only shuffles
         let cap = (me.want.length() * 1.2).max(0.3);
         let vl = v.length();
         if vl > cap {
             v *= cap / vl;
         }
-        new_vel[i] = v;
-    }
+        slot.1 = v;
+    });
+    let new_vel: Vec<DVec2> = force_slots.into_iter().map(|(_, v)| v).collect();
     for (i, w) in walkers.iter_mut().enumerate() {
         if w.fixed {
             continue;
