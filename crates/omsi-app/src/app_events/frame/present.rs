@@ -3,6 +3,8 @@
 
 use super::*;
 
+static SCREENSHOT_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 crate::app::stage_ctx!(
     /// The lighting stage's part of the game.
     LightingCx {
@@ -84,6 +86,14 @@ impl App {
     ) {
         let mut finish = false;
         let mut reconfigure = false;
+        if cfg!(target_os = "android")
+            && SCREENSHOT_SAVED.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.service_msg = Some((
+                omsi_ui::tr("Screenshot saved to the gallery").into_owned(),
+                4.0,
+            ));
+        }
         crate::themes::sync(&self.settings.ui_theme_pack, self.settings.is_light_theme());
         if let (Some(s), Some(r)) = (self.gfx.surface.as_mut(), self.renderer.as_mut()) {
             s.set_glass(r, omsi_ui::theme::th().glass.is_some());
@@ -249,42 +259,54 @@ impl App {
             scene.overlays = hud;
         }
         match picture {
-            Ok(mut px) => match {
-                // (with the on-screen controls, when there are)
-                if let Some(over) = self
+            Ok(mut px) => {
+                let over = self
                     .shell
-                    .picture_for_shot(r, s.config.width, s.config.height)
-                {
-                    crate::touch::composite(&mut px, &over);
-                }
+                    .picture_for_shot(r, s.config.width, s.config.height);
+                let touch = if include_touch {
+                    self.input.touch.picture(r, s.config.width, s.config.height)
+                } else {
+                    None
+                };
+                let (width, height) = (s.config.width, s.config.height);
                 if include_touch {
-                    if let Some(over) = self.input.touch.picture(r, s.config.width, s.config.height)
-                    {
+                    // Input-script visual tests require the file before `frame_shot` returns.
+                    if let Some(over) = over {
                         crate::touch::composite(&mut px, &over);
                     }
-                }
-                image::save_buffer(
-                    &path,
-                    &px,
-                    s.config.width,
-                    s.config.height,
-                    image::ColorType::Rgba8,
-                )
-            } {
-                Ok(()) => {
-                    log::info!("input script: window picture written to {}", path.display());
-                    if !include_touch {
-                        crate::platform::to_gallery(&path);
-                        if cfg!(target_os = "android") {
-                            self.service_msg = Some((
-                                omsi_ui::tr("Screenshot saved to the gallery").into_owned(),
-                                4.0,
-                            ));
-                        }
+                    if let Some(touch) = touch {
+                        crate::touch::composite(&mut px, &touch);
                     }
+                    if let Err(e) =
+                        image::save_buffer(&path, &px, width, height, image::ColorType::Rgba8)
+                    {
+                        log::warn!("input script: {} could not be written: {e}", path.display());
+                    } else {
+                        log::info!("input script: window picture written to {}", path.display());
+                    }
+                } else {
+                    omsi_scene::threads::background_pool().spawn(move || {
+                        if let Some(over) = over {
+                            crate::touch::composite(&mut px, &over);
+                        }
+                        match image::save_buffer(&path, &px, width, height, image::ColorType::Rgba8)
+                        {
+                            Ok(()) => {
+                                crate::platform::to_gallery(&path);
+                                SCREENSHOT_SAVED.store(true, std::sync::atomic::Ordering::Relaxed);
+                                log::info!(
+                                    "input script: window picture written to {}",
+                                    path.display()
+                                );
+                            }
+                            Err(e) => log::warn!(
+                                "input script: {} could not be written: {e}",
+                                path.display()
+                            ),
+                        }
+                    });
                 }
-                Err(e) => log::warn!("input script: {} could not be written: {e}", path.display()),
-            },
+            }
             Err(e) => log::warn!("input script: the window picture could not be rendered: {e}"),
         }
     }
