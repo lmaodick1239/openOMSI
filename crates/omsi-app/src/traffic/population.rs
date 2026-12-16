@@ -1209,6 +1209,8 @@ mod ai_plate_tests {
             stringvarlists: vec![strings],
             ..Default::default()
         });
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(program.errors.is_empty(), "{:?}", program.errors);
         let mut def = omsi_vehicle::Vehicle::default();
         def.registration_mode = 1;
         def.registration_free = true;

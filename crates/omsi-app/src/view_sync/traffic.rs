@@ -1119,21 +1119,19 @@ fn prepare_lamp_updates(
     near: Option<glam::DVec3>,
     turn: u32,
 ) -> Vec<LampPreparation> {
-    let prepare = |(index, input): (usize, &LampPrepInput)| {
-        let distance = near.map_or(0.0, |p| (input.pos - p).length());
-        LampPreparation {
-            index,
-            distance,
-            update: distance <= 1200.0
-                && (distance <= LAMP_NEAR || input.animated || lamp_turn_now(input.key, turn)),
-        }
-    };
-    if inputs.len() >= LAMP_PREPARE_PARALLEL_MIN {
-        use rayon::prelude::*;
-        inputs.par_iter().enumerate().map(prepare).collect()
-    } else {
-        inputs.iter().enumerate().map(prepare).collect()
-    }
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(index, input)| {
+            let distance = near.map_or(0.0, |p| (input.pos - p).length());
+            LampPreparation {
+                index,
+                distance,
+                update: distance <= 1200.0
+                    && (distance <= LAMP_NEAR || input.animated || lamp_turn_now(input.key, turn)),
+            }
+        })
+        .collect()
 }
 
 fn red_masks_green(scripted_red: bool, scripted_green: bool, red: f32) -> bool {

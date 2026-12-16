@@ -283,6 +283,7 @@ impl EngineRenderer {
         self.shared.1.notify_one();
     }
 
+    #[cfg(test)]
     fn set_started(&self) {
         if let Ok(mut m) = self.shared.0.lock() {
             m.started = true;
@@ -326,8 +327,8 @@ impl EngineRenderer {
     }
 
     fn queue_vars(&self, num: &[(String, f32)], strs: &[(String, String)]) {
-        self.set_started();
         if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
             merge_vars(&mut m.vars, num, strs);
         }
         self.notify();
@@ -427,22 +428,22 @@ impl HtmlRenderer for EngineRenderer {
         self.queue_vars(num, strs);
     }
     fn set_vehicle(&mut self, api: &ApiValue) {
-        self.set_started();
         if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
             m.vehicle = Some(api.clone());
         }
         self.notify();
     }
     fn set_env(&mut self, api: &ApiValue) {
-        self.set_started();
         if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
             m.env = Some(api.clone());
         }
         self.notify();
     }
     fn pointer(&mut self, x: f32, y: f32, kind: PointerKind) {
-        self.set_started();
         if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
             if m.pointers.len() == MAX_POINTER_EVENTS {
                 m.pointers.pop_front();
             }
@@ -451,9 +452,23 @@ impl HtmlRenderer for EngineRenderer {
         self.notify();
     }
     fn poll_frame(&mut self) -> Option<Vec<u8>> {
-        self.set_started();
-        self.notify();
-        self.take_output(|o| o.frame.take())
+        let mut wake = false;
+        let frame = self
+            .shared
+            .0
+            .lock()
+            .map(|mut m| {
+                if !m.started {
+                    m.started = true;
+                    wake = true;
+                }
+                m.outputs.frame.take()
+            })
+            .unwrap_or_default();
+        if wake {
+            self.notify();
+        }
+        frame
     }
     fn take_events(&mut self) -> Vec<(String, f32)> {
         #[cfg(test)]
@@ -472,8 +487,8 @@ impl HtmlRenderer for EngineRenderer {
         self.notify();
     }
     fn set_depot(&mut self, api: &ApiValue) {
-        self.set_started();
         if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
             m.depot = Some(api.clone());
         }
         self.notify();
@@ -484,8 +499,8 @@ impl HtmlRenderer for EngineRenderer {
         self.take_output(|o| std::mem::take(&mut o.requests))
     }
     fn set_departures(&mut self, api: &ApiValue) {
-        self.set_started();
         if let Ok(mut m) = self.shared.0.lock() {
+            m.started = true;
             m.departures = Some(api.clone());
         }
         self.notify();
