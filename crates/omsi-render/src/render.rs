@@ -1087,64 +1087,82 @@ impl Renderer {
             self.plan_mirror_queries(scene, &f, &plan, camera, projection.is_none());
         let main_bundles = self.record_main_bundles(scene, &f, &plan);
         clock.stage(self, "bundles", "mirror.bundles");
-        // three command buffers, finished side by side (see below): the shadow maps, the
-        // depth prepass with the ambient occlusion, and the picture itself
-        let mut shadow_encoder =
-            self.device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("shadow maps"),
-                });
-        self.flush_pending_meshes(scene, &mut shadow_encoder);
+        // up to three command buffers, finished side by side (see below): the shadow maps,
+        // the depth prepass with the ambient occlusion, and the picture itself. Skip creating
+        // and submitting empty shadow/prepass encoders (e.g. mirrors, which reuse the window's
+        // shadow maps and run no prepass) to cut Vulkan/DX12 command-buffer submit overhead.
+        let need_shadow = sh.draw_shadows
+            || sh.precip.is_some()
+            || shadow_batches.iter().any(|b| !b.is_empty());
+        let need_prepass = f.prepass_on
+            || plan.ground.active()
+            || f.rt_frame
+            || f.enhanced
+            || probe_redraw
+            || f.lead_view;
         let mut enc = Encoders {
-            shadow: shadow_encoder,
-            prepass: self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("depth prepass"),
-                }),
+            shadow: need_shadow.then(|| {
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("shadow maps"),
+                    })
+            }),
+            prepass: need_prepass.then(|| {
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("depth prepass"),
+                    })
+            }),
             picture: self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("picture"),
                 }),
         };
-        self.encode_shadow_maps(&mut enc.shadow, scene, &sh, &shadow_batches, &mut timers);
-        self.encode_lamp_shadows(&mut enc.shadow, scene, &f, &shadow_batches, &mut timers);
-        self.encode_precip_map(&mut enc.shadow, scene, &sh, &shadow_batches, &mut timers);
-        let prepass_batches = if self.shares_prepass_depth(&f, &plan) {
-            plan.prefill_batches()
-        } else {
-            &plan.prepass_batches
-        };
-        self.encode_depth_prepass(&mut enc.prepass, scene, &f, prepass_batches, &mut timers);
-        if plan.ground.active() {
-            self.encode_ground(&mut enc.prepass, scene, &plan.ground, &mut timers);
+        self.flush_pending_meshes(scene, &mut enc.picture);
+        if let Some(shadow_enc) = enc.shadow.as_mut() {
+            self.encode_shadow_maps(shadow_enc, scene, &sh, &shadow_batches, &mut timers);
+            self.encode_lamp_shadows(shadow_enc, scene, &f, &shadow_batches, &mut timers);
+            self.encode_precip_map(shadow_enc, scene, &sh, &shadow_batches, &mut timers);
         }
-        self.encode_glare_sight(&mut enc.prepass, scene, &f, vp_mat, &mut timers);
-        if f.enhanced && f.lead_view && f.prepass_on && self.device_lost().is_none() {
-            if let (Some(s), Some(ao)) = (self.tone.lamp_sight.as_mut(), self.targets.ao.as_ref()) {
-                s.encode(
-                    &self.device,
-                    &self.queue,
-                    &mut enc.prepass,
-                    &ao.depth_view,
-                    vp_mat,
-                    f.ro,
-                    f.cam_rel,
+        if let Some(prepass_enc) = enc.prepass.as_mut() {
+            let prepass_batches = if self.shares_prepass_depth(&f, &plan) {
+                plan.prefill_batches()
+            } else {
+                &plan.prepass_batches
+            };
+            self.encode_depth_prepass(prepass_enc, scene, &f, prepass_batches, &mut timers);
+            if plan.ground.active() {
+                self.encode_ground(prepass_enc, scene, &plan.ground, &mut timers);
+            }
+            self.encode_glare_sight(prepass_enc, scene, &f, vp_mat, &mut timers);
+            if f.enhanced && f.lead_view && f.prepass_on && self.device_lost().is_none() {
+                if let (Some(s), Some(ao)) =
+                    (self.tone.lamp_sight.as_mut(), self.targets.ao.as_ref())
+                {
+                    s.encode(
+                        &self.device,
+                        &self.queue,
+                        prepass_enc,
+                        &ao.depth_view,
+                        vp_mat,
+                        f.ro,
+                        f.cam_rel,
+                    );
+                }
+            }
+            if f.rt_frame {
+                self.encode_ray_tracing(
+                    prepass_enc,
+                    scene,
+                    timers.set.as_ref(),
+                    &mut timers.timed,
                 );
             }
+            self.encode_sky_cube(prepass_enc, scene, &f, probe_redraw, &mut timers);
+            self.encode_clouds(prepass_enc, scene, &f, vp_mat, &mut timers);
+            self.encode_probe(prepass_enc, scene, probe_redraw, &mut timers);
         }
-        if f.rt_frame {
-            self.encode_ray_tracing(
-                &mut enc.prepass,
-                scene,
-                timers.set.as_ref(),
-                &mut timers.timed,
-            );
-        }
-        self.encode_sky_cube(&mut enc.prepass, scene, &f, probe_redraw, &mut timers);
-        self.encode_clouds(&mut enc.prepass, scene, &f, vp_mat, &mut timers);
-        self.encode_probe(&mut enc.prepass, scene, probe_redraw, &mut timers);
         let mut main_parts = self.encode_main_pass(
             &mut enc.picture,
             scene,
@@ -1162,9 +1180,15 @@ impl Renderer {
                 > 64
                 || !main_parts.is_empty()
                 || (!cfg!(any(target_os = "macos", target_os = "ios")) && main_bundles.len() >= 2));
-        // Keep post work in the existing command buffer on GL, where the
-        // backend replays the buffers serially through its context.
-        if big && !gl_backend() && !f.env.no_post_split {
+        // Keep post work in the existing command buffer on GL, or when there is no heavy
+        // post-processing (avoids creating and submitting an empty command buffer on Vulkan/DX12).
+        let has_post = f.enhanced
+            || f.temporal_frame
+            || f.masked_frame
+            || f.lighting.wetness > 0.0
+            || (f.glass_on && scene.rainfall.rate > 0.001)
+            || self.options.render_scale < 0.999;
+        if big && has_post && !gl_backend() && !f.env.no_post_split {
             let rest = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
