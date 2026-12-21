@@ -306,7 +306,7 @@ pub(crate) fn render_mirrors(
     // a mirror's small picture: nothing smaller than a few of its pixels, and nothing much
     // beyond what a mirror shows (the far distance below)
     let px = world.settings.mirror_size().max(64) as f32;
-    lighting.min_obj_size = lighting.min_obj_size.max((12.0 / px).clamp(0.03, 0.09));
+    lighting.min_obj_size = lighting.min_obj_size.max((18.0 / px).clamp(0.045, 0.11));
     // (no shadow pass of their own: the window's shadow maps are looked up, see
     // `Renderer::plan_shadow_cache`; the mirrors drawn as the Enhanced picture is show them)
     lighting.shadows = (renderer.options.mirror_shadows

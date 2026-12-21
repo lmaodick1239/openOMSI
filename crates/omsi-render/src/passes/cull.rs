@@ -86,7 +86,13 @@ const MIRROR_REACH: f32 = 600.0;
 /// road piece and mark, and they were four fifths of a city street's mirror.
 /// (`r`: bounding radius, `z`: distance along the view direction)
 fn mirror_leaves_out(main_view: bool, inside: bool, r: f32, z: f32) -> bool {
-    !inside && !main_view && r <= 100.0 && z - r > MIRROR_REACH
+    if inside || main_view {
+        return false;
+    }
+    let dist = z - r;
+    (r <= 3.0 && dist > 120.0)
+        || (r <= 12.0 && dist > 260.0)
+        || (r <= 100.0 && dist > MIRROR_REACH)
 }
 
 type FrustumView = (Mat4, f32, f32, f32, f32, f32, f32);
@@ -113,12 +119,13 @@ fn frustum_views(origin: DVec3, cameras: &[Camera], aspect: f32) -> Vec<FrustumV
 }
 
 fn sphere_seen(views: &[FrustumView], c: Vec3, r: f32) -> bool {
+    let r2 = r * r;
     views
         .iter()
         .any(|&(view, tan_x, tan_y, cos_x, cos_y, near, far)| {
             let v = view.transform_point3(c);
             let z = -v.z;
-            v.length() <= r
+            v.length_squared() <= r2
                 || (z + r >= near
                     && z - r <= far
                     && v.x.abs() <= z * tan_x + r / cos_x
@@ -147,6 +154,8 @@ impl Renderer {
             cos_y,
             fog_far,
         } = fr;
+        let inv_cos_x = 1.0 / cos_x;
+        let inv_cos_y = 1.0 / cos_y;
         self.debug_cull_dump(scene, f, &fr);
         let fov_y = camera.fov_deg.to_radians().max(1e-3);
         let max_obj_dist = self.options.max_obj_dist;
@@ -192,8 +201,9 @@ impl Renderer {
                     return None;
                 }
             }
-            // OMSI's `[isshadow]` shadow blobs, switched off (see `RenderOptions::shadow_blobs`)
-            if inst.blob && !shadow_blobs {
+            // OMSI's `[isshadow]` shadow blobs, switched off (see `RenderOptions::shadow_blobs`),
+            // and left out of small mirror textures where ground decals are invisible clutter.
+            if inst.blob && (!shadow_blobs || !main_view) {
                 return None;
             }
             let (c, r) = Self::bounding_sphere(scene, inst);
@@ -201,7 +211,7 @@ impl Renderer {
             let z = -v.z; // distance along the view direction
             // camera inside the sphere: drawn whatever the frustum says, but the
             // object's LOD still chooses (all levels of a building stood in at once)
-            let inside = v.length() <= r;
+            let inside = v.length_squared() <= r * r;
             if !inside && z + r < camera.near {
                 return None;
             }
@@ -214,7 +224,7 @@ impl Renderer {
             if mirror_leaves_out(main_view, inside, r, z) {
                 return None;
             }
-            if !inside && (v.x.abs() > z * tan_x + r / cos_x || v.y.abs() > z * tan_y + r / cos_y) {
+            if !inside && (v.x.abs() > z * tan_x + r * inv_cos_x || v.y.abs() > z * tan_y + r * inv_cos_y) {
                 return None;
             }
             // The screen size: the diameter over the distance to the camera (not the
@@ -589,10 +599,15 @@ mod tests {
 
     #[test]
     fn mirrors_leave_out_only_small_far_objects() {
-        // a mirror: a road piece past its reach goes, one within it stays
-        assert!(mirror_leaves_out(false, false, 10.0, 700.0));
-        assert!(!mirror_leaves_out(false, false, 10.0, 600.0));
+        // small roadside props drop past 120 m, medium ones past 260 m, larger ones past 600 m
+        assert!(mirror_leaves_out(false, false, 2.0, 125.0));
+        assert!(!mirror_leaves_out(false, false, 2.0, 120.0));
+        assert!(mirror_leaves_out(false, false, 10.0, 275.0));
+        assert!(!mirror_leaves_out(false, false, 10.0, 265.0));
         assert!(!mirror_leaves_out(false, false, 10.0, 50.0));
+        // a larger piece past its 600 m reach goes, one within it stays
+        assert!(mirror_leaves_out(false, false, 25.0, 700.0));
+        assert!(!mirror_leaves_out(false, false, 25.0, 600.0));
         // the boundary is the sphere's near side, not its centre
         assert!(!mirror_leaves_out(false, false, 100.0, 699.0));
         assert!(mirror_leaves_out(false, false, 100.0, 701.0));
