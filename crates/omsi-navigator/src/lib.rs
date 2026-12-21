@@ -36,7 +36,7 @@ use omsi_sim::ai_traffic::TrafficSim;
 
 // neutral dark, half transparent, calm
 const NAV_SLOW_FPS: f32 = 30.0;
-const NAV_MAX_FPS: f32 = 75.0;
+const NAV_MAX_FPS: f32 = 24.0;
 // (the launcher's map picture draws with these too, so the two maps cannot look apart)
 pub const ROAD_CASING: Color = style::LIGHT.road_edge;
 pub const ROAD: Color = style::LIGHT.road;
@@ -583,7 +583,7 @@ fn draw_every(now: u32, frame_dt: f32) -> u32 {
     if ideal > n - 1.0 - 0.08 && ideal <= n + 0.08 {
         return now;
     }
-    (ideal.ceil() as u32).clamp(1, 4)
+    (ideal.ceil() as u32).clamp(1, 6)
 }
 
 const MAX_ZOOM: f64 = 320.0;
