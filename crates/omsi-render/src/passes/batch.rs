@@ -239,7 +239,7 @@ fn opaque_items_parts(
     blended: &mut Vec<usize>,
 ) {
     let parts = match pool {
-        Some(p) if visible.len() >= 4096 => (visible.len() / 1024).min(p.current_num_threads() * 2),
+        Some(p) if visible.len() >= 1024 => (visible.len() / 512).min(p.current_num_threads() * 2),
         _ => 1,
     };
     if parts <= 1 {

@@ -26,6 +26,8 @@ struct MainTargets<'t> {
     )>,
     /// the bundles of the last part (all of them when the pass is not split)
     bundles: &'t [wgpu::RenderBundle],
+    /// Indirect draw argument offsets when `MULTI_DRAW_INDIRECT` is active.
+    indirect: Option<&'t IndirectOffsets>,
 }
 
 impl Renderer {
@@ -46,6 +48,7 @@ impl Renderer {
         f: &FrameCtx,
         plan: &DrawPlan,
         main_bundles: &[wgpu::RenderBundle],
+        indirect: Option<&IndirectOffsets>,
         timers: &mut PassTimers,
     ) -> Vec<wgpu::CommandEncoder> {
         let (width, height, enhanced, with_overlays, lighting) =
@@ -234,6 +237,7 @@ impl Renderer {
                 prefill,
                 masked,
                 bundles: &main_bundles[tail..],
+                indirect,
             };
             for g in 0..parts.saturating_sub(1) {
                 let first = g == 0;
@@ -541,6 +545,7 @@ impl Renderer {
             prefill,
             masked,
             bundles,
+            indirect: _,
         } = *mt;
         // the enhanced pass's screen mask beside the picture (see `MASK_FORMAT`)
         let mask_attachment = hdr.map(|h| wgpu::RenderPassColorAttachment {
@@ -701,16 +706,26 @@ impl Renderer {
         section_stamp(&mut pass, draw_timer, false);
         if bundles.is_empty() {
             pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
-            encode_batches(
-                &mut pass,
-                scene,
-                if presurface_prefill {
-                    &plan.main_batches[plan.presurface_batch_end..]
-                } else {
-                    &plan.main_batches
-                },
-                |pipe| main_pipeline(pp, pipe),
-            );
+            let (main_slice, main_off) = if presurface_prefill {
+                (
+                    &plan.main_batches[plan.presurface_batch_end..],
+                    mt.indirect.and_then(|o| {
+                        scene
+                            .indirect_buf
+                            .as_ref()
+                            .map(|b| (b, o.main + plan.presurface_batch_end as u32))
+                    }),
+                )
+            } else {
+                (
+                    &plan.main_batches[..],
+                    mt.indirect
+                        .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.main))),
+                )
+            };
+            encode_batches_mdi(&mut pass, scene, main_slice, main_off, |pipe| {
+                main_pipeline(pp, pipe)
+            });
         } else {
             // the batches, recorded as bundles on several threads (see `record_bundles`)
             pass.execute_bundles(bundles.iter());
@@ -725,7 +740,7 @@ impl Renderer {
             "subpass: main overlays",
         );
         section_stamp(&mut pass, late_timer, false);
-        self.encode_main_late(&mut pass, scene, f, plan, pp);
+        self.encode_main_late(&mut pass, scene, f, plan, pp, mt.indirect);
         if let Some(s) = sun_sight {
             self.encode_sun_sight(&mut pass, scene, pp, s);
         }
@@ -765,6 +780,7 @@ impl Renderer {
         f: &FrameCtx,
         plan: &DrawPlan,
         pp: &'p PassPipelines,
+        indirect: Option<&IndirectOffsets>,
     ) {
         let lighting = f.lighting;
         let cab_batches = &plan.cab_batches;
@@ -877,7 +893,11 @@ impl Renderer {
         for late in [false, true] {
             if late && !cab_batches.is_empty() {
                 pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
-                encode_batches(pass, scene, cab_batches, |pipe| main_pipeline(pp, pipe));
+                let cab_ind = indirect
+                    .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.cab)));
+                encode_batches_mdi(pass, scene, cab_batches, cab_ind, |pipe| {
+                    main_pipeline(pp, pipe)
+                });
             }
             if let Some(cb) = scene.corona_buf.as_ref().filter(|_| coronas_on) {
                 pass.set_pipeline(&pp.corona_pipeline);

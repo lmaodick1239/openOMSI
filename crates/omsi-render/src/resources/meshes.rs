@@ -9,6 +9,9 @@ pub struct GpuMesh {
     /// Where the mesh lies in its page's buffers (pages hold many meshes); `page` is its
     /// page in the scene's list, `u32::MAX` for a page of its own.
     pub(crate) page: u32,
+    /// Dense identifier of the underlying vertex/index buffer pair, used to sort draws so
+    /// meshes sharing a buffer (including worker-prepared pages) bind once and coalesce in MDI.
+    pub(crate) sort_page: u32,
     pub(crate) base_vertex: i32,
     pub(crate) first_index: u32,
     pub(crate) vertex_offset: u64,
@@ -39,6 +42,13 @@ pub struct GpuMesh {
     /// This mesh's rest vertices, bone weights and bones, when it is skinned on the GPU
     /// (see `Renderer::set_mesh_skin`): its `vertex_buf` is then the posed copy.
     pub(crate) skin: Option<SkinMesh>,
+}
+
+impl GpuMesh {
+    /// Whether this mesh has coplanar duplicate material slots that rely on per-object depth stepping.
+    pub fn has_duplicate_surfaces(&self) -> bool {
+        !self.duplicate_surface_slots.is_empty()
+    }
 }
 
 /// One vertex's bones and weights as the skinning compute pass reads them.
@@ -158,6 +168,8 @@ pub fn no_device(device: &wgpu::Device) -> bool {
 pub(crate) struct MeshPage {
     pub(crate) vertex: wgpu::Buffer,
     pub(crate) index: wgpu::Buffer,
+    /// Unique identifier for sorting draws by buffer pair (shared across worker-prepared pages too).
+    pub(crate) sort_id: u32,
     /// The pages' room (their buffers' sizes, but on no device: those are a token there).
     pub(crate) vertex_cap: u64,
     pub(crate) index_cap: u64,
@@ -309,9 +321,13 @@ impl MeshPage {
                 },
             )
         };
+        static NEXT_SORT_PAGE: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(1);
+        let sort_id = NEXT_SORT_PAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(MeshPage {
             vertex: buffer(vertex_bytes, wgpu::BufferUsages::VERTEX)?,
             index: buffer(index_bytes, wgpu::BufferUsages::INDEX)?,
+            sort_id,
             vertex_cap: vertex_bytes.max(32),
             index_cap: index_bytes.max(32),
             real,
@@ -390,6 +406,7 @@ impl MeshPage {
             vertex_buf: self.vertex.clone(),
             index_buf: self.index.clone(),
             page,
+            sort_page: self.sort_id,
             base_vertex: (at.0 / std::mem::size_of::<Vertex>() as u64) as i32,
             first_index: (at.1 / 4) as u32,
             vertex_offset: at.0,
@@ -417,6 +434,7 @@ impl GpuMesh {
             vertex_buf,
             index_buf,
             page: u32::MAX,
+            sort_page: 0,
             base_vertex: 0,
             first_index: 0,
             vertex_offset: 0,

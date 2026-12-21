@@ -1082,6 +1082,7 @@ impl Renderer {
         clock.stage(self, "items", "mirror.items");
         plan.split_rain(scene, f.glass_on);
         self.upload_draw_list(scene, &plan.list);
+        let indirect = self.upload_indirect_args(scene, &plan, &shadow_batches, f.env.no_bundles);
         clock.stage(self, "upload", "mirror.upload");
         let mirror_queries =
             self.plan_mirror_queries(scene, &f, &plan, camera, projection.is_none());
@@ -1108,8 +1109,22 @@ impl Renderer {
                     label: Some("picture"),
                 }),
         };
-        self.encode_shadow_maps(&mut enc.shadow, scene, &sh, &shadow_batches, &mut timers);
-        self.encode_lamp_shadows(&mut enc.shadow, scene, &f, &shadow_batches, &mut timers);
+        self.encode_shadow_maps(
+            &mut enc.shadow,
+            scene,
+            &sh,
+            &shadow_batches,
+            indirect.as_ref(),
+            &mut timers,
+        );
+        self.encode_lamp_shadows(
+            &mut enc.shadow,
+            scene,
+            &f,
+            &shadow_batches,
+            indirect.as_ref(),
+            &mut timers,
+        );
         self.encode_precip_map(&mut enc.shadow, scene, &sh, &shadow_batches, &mut timers);
         let prepass_batches = if self.shares_prepass_depth(&f, &plan) {
             plan.prefill_batches()
@@ -1151,6 +1166,7 @@ impl Renderer {
             &f,
             &plan,
             &main_bundles,
+            indirect.as_ref(),
             &mut timers,
         );
         self.encode_mirror_queries(&mut enc.picture, scene, &f, &plan, &mirror_queries);

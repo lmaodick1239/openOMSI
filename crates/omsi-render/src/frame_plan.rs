@@ -57,6 +57,24 @@ pub(crate) struct Batch {
     pub(crate) instances: std::ops::Range<u32>,
 }
 
+/// GPU indirect draw arguments matching `wgpu::util::DrawIndexedIndirectArgs` (20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DrawIndexedIndirectArgs {
+    pub(crate) index_count: u32,
+    pub(crate) instance_count: u32,
+    pub(crate) first_index: u32,
+    pub(crate) base_vertex: i32,
+    pub(crate) first_instance: u32,
+}
+
+/// Starting indices (in `DrawIndexedIndirectArgs` elements) inside `Scene::indirect_buf`.
+pub(crate) struct IndirectOffsets {
+    pub(crate) main: u32,
+    pub(crate) cab: u32,
+    pub(crate) shadow: [u32; crate::SHADOW_LISTS],
+}
+
 /// Turn draw items into batches, appending their entries to `list`. `sort`: the order does
 /// not matter (depth-tested opaque and alpha-tested draws), so draws alike are gathered;
 /// otherwise only neighbours are merged (the blended pass keeps its far-to-near order).
@@ -86,20 +104,29 @@ pub(crate) fn batch_items(
     // A one-item or empty run needs no key allocation or sorting.
     if sort && items.len() > 1 {
         let bits = |n: u32| u32::BITS - n.leading_zeros();
-        let (mut look, mut mesh, mut range) = (0, 0, 0);
+        let page_of = |mesh: u32| -> u32 { scene.meshes[mesh as usize].sort_page };
+        let (mut look, mut page_max, mut mesh, mut range) = (0, 0, 0, 0);
         for d in items.iter() {
-            (look, mesh, range) = (look | d.look, mesh | d.mesh, range | d.range);
+            (look, page_max, mesh, range) = (
+                look | d.look,
+                page_max | page_of(d.mesh),
+                mesh | d.mesh,
+                range | d.range,
+            );
         }
         let mesh_shift = bits(range);
-        let look_shift = mesh_shift + bits(mesh);
+        let page_shift = mesh_shift + bits(mesh);
+        let look_shift = page_shift + bits(page_max);
         let pipe_shift = look_shift + bits(look);
         if pipe_shift + 8 <= 64 {
-            // one number a draw sorts twice as fast as comparing the four fields
+            // one number a draw sorts twice as fast as comparing the fields, and grouping by
+            // mesh page within each (pipe, look) maximizes multi-draw indirect runs
             let mut keys: Vec<(u64, u32, u32)> = items
                 .iter()
                 .map(|d| {
                     let key = (d.pipe as u64) << pipe_shift
                         | (d.look as u64) << look_shift
+                        | (page_of(d.mesh) as u64) << page_shift
                         | (d.mesh as u64) << mesh_shift
                         | d.range as u64;
                     (key, d.entry, d.material)
@@ -118,7 +145,7 @@ pub(crate) fn batch_items(
                 }
                 let d = DrawItem {
                     pipe: (key >> pipe_shift) as u8,
-                    mesh: field(key, mesh_shift, look_shift),
+                    mesh: field(key, mesh_shift, page_shift),
                     range: field(key, 0, mesh_shift),
                     material,
                     look: field(key, look_shift, pipe_shift),
@@ -128,7 +155,7 @@ pub(crate) fn batch_items(
             }
             return;
         }
-        items.sort_unstable_by_key(|d| (d.pipe, d.look, d.mesh, d.range));
+        items.sort_unstable_by_key(|d| (d.pipe, d.look, page_of(d.mesh), d.mesh, d.range));
     }
     let mut k = 0;
     while k < items.len() {
@@ -210,6 +237,72 @@ pub(crate) fn encode_batches_filtered<'a, E: wgpu::util::RenderEncoder<'a>>(
             base_vertex,
             b.instances.clone(),
         );
+    }
+}
+
+/// Record batches into a render pass using `multi_draw_indexed_indirect` whenever consecutive
+/// batches share pipeline, material, and mesh vertex/index buffers. Falls back to
+/// `encode_batches` when `indirect` is `None`.
+pub(crate) fn encode_batches_mdi<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    scene: &'a Scene,
+    batches: &[Batch],
+    indirect: Option<(&'a wgpu::Buffer, u32)>,
+    pipeline: impl Fn(u8) -> &'a wgpu::RenderPipeline,
+) {
+    let Some((ind_buf, base_idx)) = indirect else {
+        encode_batches(pass, scene, batches, pipeline);
+        return;
+    };
+    let (mut pipe, mut material) = (u8::MAX, u32::MAX);
+    let mut page: Option<(&wgpu::Buffer, &wgpu::Buffer)> = None;
+    let mut i = 0;
+    while i < batches.len() {
+        let b = &batches[i];
+        let m = &scene.meshes[b.mesh as usize];
+        if b.pipe != pipe {
+            pass.set_pipeline(pipeline(b.pipe));
+            pipe = b.pipe;
+        }
+        if page.is_none_or(|(v, ib)| *v != m.vertex_buf || *ib != m.index_buf) {
+            pass.set_vertex_buffer(0, m.vertex_buf.slice(..));
+            pass.set_index_buffer(m.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            page = Some((&m.vertex_buf, &m.index_buf));
+        }
+        if b.material != material {
+            pass.set_bind_group(
+                1,
+                Some(&scene.materials[b.material as usize].bind_group),
+                &[],
+            );
+            material = b.material;
+        }
+        let mut end = i + 1;
+        while end < batches.len() {
+            let nb = &batches[end];
+            if nb.pipe != pipe || nb.material != material {
+                break;
+            }
+            if nb.mesh != b.mesh {
+                let nm = &scene.meshes[nb.mesh as usize];
+                if nm.vertex_buf != m.vertex_buf || nm.index_buf != m.index_buf {
+                    break;
+                }
+            }
+            end += 1;
+        }
+        let run = end - i;
+        if run == 1 {
+            pass.draw_indexed(
+                m.first_index + b.first..m.first_index + b.first + b.count,
+                m.base_vertex,
+                b.instances.clone(),
+            );
+        } else {
+            let offset = (base_idx + i as u32) as u64 * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64;
+            pass.multi_draw_indexed_indirect(ind_buf, offset, run as u32);
+        }
+        i = end;
     }
 }
 

@@ -212,6 +212,7 @@ impl Renderer {
         scene: &Scene,
         sh: &ShadowPlan,
         shadow_batches: &[Vec<Batch>; SHADOW_LISTS],
+        indirect: Option<&IndirectOffsets>,
         timers: &mut PassTimers,
     ) {
         let (draw_shadows, redraw_near, redraw_far) =
@@ -267,7 +268,9 @@ impl Renderer {
                 // the atlas: near cascade on the left half, close cascade on the right
                 let sz = self.options.shadow_size as f32;
                 pass.set_viewport(0.0, 0.0, sz, sz, 0.0, 1.0);
-                encode_batches(&mut pass, scene, &shadow_batches[0], |pipe| {
+                let ind0 = indirect
+                    .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.shadow[0])));
+                encode_batches_mdi(&mut pass, scene, &shadow_batches[0], ind0, |pipe| {
                     &self.shadows.shadow_pipelines[pipe as usize]
                 });
                 let csz = self.options.shadow_size.min(SHADOW_CLOSE_MAX) as f32;
@@ -278,7 +281,9 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                     pass.set_bind_group(0, scene.shadow_bind_group.as_ref().unwrap(), &[]);
                 }
-                encode_batches(&mut pass, scene, &shadow_batches[2], |pipe| {
+                let ind2 = indirect
+                    .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.shadow[2])));
+                encode_batches_mdi(&mut pass, scene, &shadow_batches[2], ind2, |pipe| {
                     &self.shadows.shadow_pipelines[4 + pipe as usize]
                 });
             } else {
@@ -289,7 +294,9 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                     pass.set_bind_group(0, scene.shadow_bind_group.as_ref().unwrap(), &[]);
                 }
-                encode_batches(&mut pass, scene, &shadow_batches[cascade], |pipe| {
+                let ind_c = indirect
+                    .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.shadow[cascade])));
+                encode_batches_mdi(&mut pass, scene, &shadow_batches[cascade], ind_c, |pipe| {
                     &self.shadows.shadow_pipelines[cascade * 2 + pipe as usize]
                 });
             }
@@ -304,6 +311,7 @@ impl Renderer {
         scene: &Scene,
         f: &FrameCtx,
         shadow_batches: &[Vec<Batch>; SHADOW_LISTS],
+        indirect: Option<&IndirectOffsets>,
         timers: &mut PassTimers,
     ) {
         let lamp_shadows = &f.lamp_shadows;
@@ -404,7 +412,9 @@ impl Renderer {
                 pass.set_pipeline(&self.shadows.shadow_clear_pipeline);
                 pass.draw(0..3, 0..1);
                 pass.set_bind_group(0, scene.shadow_bind_group.as_ref().unwrap(), &[]);
-                encode_batches(&mut pass, scene, &shadow_batches[3 + k], |pipe| {
+                let ind_l = indirect
+                    .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.shadow[3 + k])));
+                encode_batches_mdi(&mut pass, scene, &shadow_batches[3 + k], ind_l, |pipe| {
                     &self.shadows.shadow_pipelines[6 + pipe as usize]
                 });
             }
