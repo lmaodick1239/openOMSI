@@ -1014,6 +1014,30 @@ pub struct PendingUpload {
     pub(super) placing: Placing,
 }
 
+/// Grouping key for per-tile static scenery mesh batching: 64 m world cell, material look,
+/// shadow caster flag, render phase, and one-sided culling flag.
+pub(super) type StaticBatchKey = (i32, i32, u32, bool, u8, bool);
+
+/// One static scenery mesh range queued for per-tile batching.
+pub(super) struct StaticBatchItem {
+    pub(super) ot: Arc<ObjectType>,
+    pub(super) mi: usize,
+    pub(super) first: u32,
+    pub(super) count: u32,
+    pub(super) pos: DVec3,
+    pub(super) xf: Mat4,
+    pub(super) mesh_id: MeshId,
+    pub(super) mats: Vec<MaterialId>,
+    pub(super) single_range: bool,
+}
+
+/// Bucket of static scenery mesh ranges that share a material look and render state.
+pub(super) struct StaticBatchBucket {
+    pub(super) mat_id: MaterialId,
+    pub(super) render_phase: RenderPhase,
+    pub(super) items: Vec<StaticBatchItem>,
+}
+
 /// How far [`World::place_step`] got with a tile, and what it made so far.
 #[derive(Default)]
 pub(super) struct Placing {
@@ -1035,6 +1059,8 @@ pub(super) struct Placing {
     /// would punch holes into a traffic island). Painted terrain layers belong to the
     /// ground itself and must not be projected onto a spline verge or object.
     pub(super) terrain_mapping_mat: Option<MaterialId>,
+    /// Static scenery mesh ranges accumulated during phase 3 and merged before phase 4.
+    pub(super) static_batches: HashMap<StaticBatchKey, StaticBatchBucket>,
 }
 
 impl PendingUpload {

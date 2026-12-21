@@ -867,7 +867,7 @@ fn spline_batches_keep_materials_cells_shadows_and_long_segments_separate() {
             Default::default(),
         ),
         (
-            mesh(49.0, 2.0),
+            mesh(129.0, 2.0),
             ty.clone(),
             false,
             DVec3::ZERO,
@@ -902,14 +902,14 @@ fn spline_batches_keep_materials_cells_shadows_and_long_segments_separate() {
             Default::default(),
         ),
         (
-            mesh(1.0, 100.0),
+            mesh(1.0, 140.0),
             ty.clone(),
             false,
             DVec3::ZERO,
             Default::default(),
         ),
         (
-            mesh(1.0, 100.0),
+            mesh(1.0, 140.0),
             ty.clone(),
             false,
             DVec3::ZERO,
@@ -975,11 +975,11 @@ fn ground_spline_batches_preserve_faces_and_uvs_with_local_bounds() {
     let batched = batch_ground_splines(vec![
         a.clone(),
         b.clone(),
-        mesh(49.0, 0.0, 2.0, true),
-        mesh(1.0, 49.0, 2.0, true),
+        mesh(129.0, 0.0, 2.0, true),
+        mesh(1.0, 129.0, 2.0, true),
         mesh(1.0, 0.0, 2.0, false),
-        mesh(1.0, 0.0, 100.0, true),
-        mesh(1.0, 0.0, 100.0, true),
+        mesh(1.0, 0.0, 140.0, true),
+        mesh(1.0, 0.0, 140.0, true),
     ]);
     assert_eq!(batched.len(), 6);
     let combined = &batched[0];

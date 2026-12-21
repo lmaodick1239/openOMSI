@@ -39,6 +39,54 @@ pub struct MeshData {
 }
 
 impl MeshData {
+    /// Merge all ranges that share the same material slot into one contiguous index range per
+    /// slot, preserving first-seen slot order.
+    pub fn coalesce_slots(&self) -> MeshData {
+        self.coalesce_by_slot_map(|s| s)
+    }
+
+    /// Merge all ranges whose mapped canonical slot (`map_slot(slot)`) matches into one
+    /// contiguous index range per canonical slot, preserving first-seen order.
+    pub fn coalesce_by_slot_map(&self, map_slot: impl Fn(u32) -> u32) -> MeshData {
+        if self.ranges.len() <= 1 {
+            return self.clone();
+        }
+        let mut slot_order: Vec<u32> = Vec::new();
+        let mut by_slot: Vec<Vec<u32>> = Vec::new();
+        for &(start, count, slot) in &self.ranges {
+            if count == 0 {
+                continue;
+            }
+            let canon = map_slot(slot);
+            let idx = match slot_order.iter().position(|&s| s == canon) {
+                Some(i) => i,
+                None => {
+                    slot_order.push(canon);
+                    by_slot.push(Vec::new());
+                    slot_order.len() - 1
+                }
+            };
+            by_slot[idx].extend_from_slice(
+                &self.indices[start as usize..(start + count) as usize],
+            );
+        }
+        let mut out = MeshData {
+            positions: self.positions.clone(),
+            normals: self.normals.clone(),
+            uvs: self.uvs.clone(),
+            indices: Vec::with_capacity(self.indices.len()),
+            ranges: Vec::with_capacity(slot_order.len()),
+            one_sided: self.one_sided,
+        };
+        for (slot, indices) in slot_order.into_iter().zip(by_slot) {
+            let start = out.indices.len() as u32;
+            let count = indices.len() as u32;
+            out.indices.extend(indices);
+            out.ranges.push((start, count, slot));
+        }
+        out
+    }
+
     /// Join static meshes with the same ordered material slots and winding. Each range
     /// keeps its place in the material order, but draws all segments in one call.
     /// Positions must already be expressed in the same coordinate frame.

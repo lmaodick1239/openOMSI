@@ -2,7 +2,24 @@
 use super::*;
 use crate::spline_layers::SplineLayer;
 
-/// Short static spline segments with matching materials share a mesh within a 48 m cell.
+/// Cell size and maximum segment length (m) for static spline batching.
+const SPLINE_BATCH_CELL: f32 = 128.0;
+
+/// Textures whose format never carries an alpha channel in OMSI splines: Simple Spline Editor
+/// writes `[matl_alpha] 2` on `.bmp` textures by default, which `place_spline` renders as
+/// `AlphaMode::Opaque` because `has_alpha` is false. Treating them as blended here prevented
+/// thousands of opaque rail, barrier, and pavement splines from batching.
+fn spline_tex_can_blend(file: &str) -> bool {
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    !ext.eq_ignore_ascii_case("bmp")
+        && !ext.eq_ignore_ascii_case("jpg")
+        && !ext.eq_ignore_ascii_case("jpeg")
+}
+
+/// Short static spline segments with matching materials share a mesh within a 96 m cell.
 /// Their coordinates, material order, terrain mapping and shadow flag stay intact; long segments retain
 /// their own culling bounds. The original meshes remain in the staging/collision data.
 pub(super) fn batch_static_splines(
@@ -36,9 +53,28 @@ pub(super) fn batch_static_splines(
             ty.def
                 .textures
                 .get(r.2 as usize)
-                .is_some_and(|t| t.alpha >= 2)
+                .is_some_and(|t| t.alpha >= 2 && spline_tex_can_blend(&t.file))
         });
-        let short = !blended && centre.is_finite() && (hi - lo).length() <= 48.0;
+        let short = !blended && centre.is_finite() && (hi - lo).length() <= SPLINE_BATCH_CELL;
+        // Coalesce duplicate material-slot ranges on splines so alternating `[profile]` blocks
+        // (e.g. rail sleepers, pedestrian covers, brick slopes, sound barriers) emit one draw
+        // per unique material slot instead of one per profile strip.
+        let mesh = if mesh.ranges.len() > 1 {
+            let mut has_dup = false;
+            for (i, r) in mesh.ranges.iter().enumerate() {
+                if mesh.ranges[..i].iter().any(|prev| prev.2 == r.2) {
+                    has_dup = true;
+                    break;
+                }
+            }
+            if has_dup {
+                Arc::new(mesh.coalesce_slots())
+            } else {
+                mesh
+            }
+        } else {
+            mesh
+        };
         let group = if short {
             let slots: Vec<_> = mesh.ranges.iter().map(|r| r.2).collect();
             // UV generation is already complete. Only the textures of the remaining
@@ -59,7 +95,14 @@ pub(super) fn batch_static_splines(
                                     .iter()
                                     .map(|&s| {
                                         let texture = &ty.def.textures[s as usize];
-                                        (s, texture.file.clone(), texture.alpha)
+                                        let eff_alpha = if texture.alpha >= 2
+                                            && !spline_tex_can_blend(&texture.file)
+                                        {
+                                            0
+                                        } else {
+                                            texture.alpha
+                                        };
+                                        (s, texture.file.clone(), eff_alpha)
                                     })
                                     .collect::<Vec<_>>(),
                             );
@@ -72,8 +115,8 @@ pub(super) fn batch_static_splines(
             };
             let key = (
                 material_type,
-                (centre.x / 48.0).floor() as i32,
-                (centre.y / 48.0).floor() as i32,
+                (centre.x / SPLINE_BATCH_CELL).floor() as i32,
+                (centre.y / SPLINE_BATCH_CELL).floor() as i32,
                 casts,
                 mesh.one_sided,
                 slots,
@@ -121,11 +164,11 @@ pub(super) fn batch_ground_splines(meshes: Vec<Arc<MeshData>>) -> Vec<Arc<MeshDa
             |(lo, hi), &p| (lo.min(p), hi.max(p)),
         );
         let centre = (lo + hi) * 0.5;
-        let group = if centre.is_finite() && (hi - lo).length() <= 48.0 {
+        let group = if centre.is_finite() && (hi - lo).length() <= SPLINE_BATCH_CELL {
             let key = (
-                (centre.x / 48.0).floor() as i32,
-                (centre.y / 48.0).floor() as i32,
-                (centre.z / 48.0).floor() as i32,
+                (centre.x / SPLINE_BATCH_CELL).floor() as i32,
+                (centre.y / SPLINE_BATCH_CELL).floor() as i32,
+                (centre.z / SPLINE_BATCH_CELL).floor() as i32,
                 mesh.one_sided,
             );
             *cells.entry(key).or_insert_with(|| {

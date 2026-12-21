@@ -238,6 +238,16 @@ impl Material {
     pub fn transmap_declared(&self) -> bool {
         (self.uniform.params2[3] + 0.5) as u32 & 2 != 0
     }
+
+    /// Materials that draw alike (same textures, sampler and values) share this number.
+    pub fn look(&self) -> u32 {
+        self.look
+    }
+
+    /// Whether the material uses wind sway (which relies on the instance's local origin).
+    pub fn is_swaying(&self) -> bool {
+        self.uniform.sway[0] != 0.0 || self.uniform.sway[1] != 0.0
+    }
 }
 
 /// The material manager's settings beyond the maps of `add_material_all`: depth handling,

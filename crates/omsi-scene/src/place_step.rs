@@ -167,6 +167,7 @@ impl World {
                 }
                 _ => {
                     let Some(o) = p.objects.pop() else {
+                        self.flush_static_batches(renderer, scene, gpu, tg, pl);
                         pl.phase = 4;
                         continue;
                     };
@@ -783,7 +784,117 @@ impl World {
             (warped.as_deref(), &type_meshes, &terrain_slots),
             &mut type_lods,
         );
+        let radius = mesh_list
+            .iter()
+            .map(|m| m.0)
+            .chain(type_lods.iter().flat_map(|l| l.2.iter().map(|m| m.0)))
+            .filter_map(|id| scene.meshes.get(id))
+            .filter(|m| m.bounds_radius > 0.0)
+            .map(|m| m.bounds_center.length() + m.bounds_radius)
+            .fold(0.0f32, f32::max);
+        let detail = if ot.sco.model.detail_factor != 1.0 {
+            ot.sco.model.detail_factor
+        } else {
+            ot.model.detail_factor
+        };
+        let any_distance = ot.sco.model.no_distance_check
+            || ot.model.no_distance_check
+            || ot.model.meshes.iter().any(|m| m.no_distance_check);
+        let near_only = stand_in_area(&ot, &xf, pos, (p.tx, p.ty));
+        let static_batch_ok = !omsi_render::no_device(&renderer.device)
+            && lamp.is_none()
+            && !parked
+            && !editable
+            && warped.is_none()
+            && strings.is_empty()
+            && object_script.is_none()
+            && !has_pages
+            && !has_lower
+            && !type_auto_night
+            && type_variants.is_empty()
+            && terrain_slots.is_empty()
+            && !surface
+            && !ot.paint
+            && !ot.sco.is_help_arrow
+            && !ot.sco.is_bus_stop
+            && ot.sco.render_type != omsi_scenery::sco::RenderType::PreSurface
+            && ot.sco.crash_mode_pole.is_none()
+            && ot.dynamic_textures.is_empty()
+            && ot.model.text_textures.is_empty()
+            && ot.model.html_textures.is_empty()
+            && lod0_lo == 0.0
+            && lod0_max == f32::MAX
+            && detail == 1.0
+            && !any_distance
+            && near_only.is_none()
+            && radius > 0.0
+            && radius <= 30.0
+            && xf.determinant() > 1e-6;
+        let cell = (
+            (pos.x / 64.0).floor() as i32,
+            (pos.y / 64.0).floor() as i32,
+        );
         for (mi, (mesh_id, mats)) in mesh_list.iter().enumerate() {
+            if static_batch_ok
+                && !ot.mesh_shadow.get(mi).copied().unwrap_or(false)
+                && scene
+                    .meshes
+                    .get(*mesh_id)
+                    .is_some_and(|gm| !gm.has_duplicate_surfaces() && gm.bounds_radius <= 30.0)
+            {
+                if let Some((mdata, _, overrides)) = ot.meshes.get(mi) {
+                    let can_batch_mesh = !mdata.ranges.is_empty()
+                        && !overrides.iter().any(|ov| ov.freetex.is_some())
+                        && mdata.ranges.iter().all(|&(_, count, slot)| {
+                            count > 0
+                                && mats
+                                    .get(slot as usize)
+                                    .and_then(|&id| scene.materials.get(id))
+                                    .is_some_and(|mat| {
+                                        mat.alpha != AlphaMode::Blend
+                                            && !mat.no_z_check
+                                            && !mat.is_swaying()
+                                            && mat.z_bias == 0
+                                    })
+                        });
+                    if can_batch_mesh {
+                        let omsi_caster = ot.mesh_casts.get(mi).copied().unwrap_or(false);
+                        let single_range = mdata.ranges.len() == 1;
+                        for &(first, count, slot) in &mdata.ranges {
+                            let mat_id = mats[slot as usize];
+                            let look = scene.materials[mat_id].look();
+                            let bkey = (
+                                cell.0,
+                                cell.1,
+                                look,
+                                omsi_caster,
+                                render_phase as u8,
+                                mdata.one_sided,
+                            );
+                            pl.static_batches
+                                .entry(bkey)
+                                .or_insert_with(|| StaticBatchBucket {
+                                    mat_id,
+                                    render_phase,
+                                    items: Vec::new(),
+                                })
+                                .items
+                                .push(StaticBatchItem {
+                                    ot: ot.clone(),
+                                    mi,
+                                    first,
+                                    count,
+                                    pos,
+                                    xf,
+                                    mesh_id: *mesh_id,
+                                    mats: mats.clone(),
+                                    single_range,
+                                });
+                        }
+                        continue;
+                    }
+                }
+            }
             self.place_object_mesh(
                 renderer,
                 scene,
@@ -815,23 +926,6 @@ impl World {
         // (performance_minObjSize, performance_maxObjDist, [detail_factor],
         // [noDistanceCheck]); its sphere about its origin holds every level
         {
-            let radius = mesh_list
-                .iter()
-                .map(|m| m.0)
-                .chain(type_lods.iter().flat_map(|l| l.2.iter().map(|m| m.0)))
-                .filter_map(|id| scene.meshes.get(id))
-                .filter(|m| m.bounds_radius > 0.0)
-                .map(|m| m.bounds_center.length() + m.bounds_radius)
-                .fold(0.0f32, f32::max);
-            let detail = if ot.sco.model.detail_factor != 1.0 {
-                ot.sco.model.detail_factor
-            } else {
-                ot.model.detail_factor
-            };
-            let any_distance = ot.sco.model.no_distance_check
-                || ot.model.no_distance_check
-                || ot.model.meshes.iter().any(|m| m.no_distance_check);
-            let near_only = stand_in_area(&ot, &xf, pos, (p.tx, p.ty));
             for inst in all_instances.iter().chain(&lod_instances) {
                 scene.instances[*inst].shadow_owner =
                     ot.sco.crash_mode_pole.is_some().then_some(collision_key);
@@ -1396,6 +1490,102 @@ impl World {
                     text_slot_mats.push((slot, o.item, mat));
                     renderer.set_material(scene, inst, slot, mat);
                 }
+            }
+        }
+    }
+
+    /// Merge queued static scenery mesh ranges within each 64 m tile cell by material look and
+    /// render state, turning hundreds of per-object draw calls into single batched draws.
+    fn flush_static_batches(
+        &self,
+        renderer: &Renderer,
+        scene: &mut Scene,
+        gpu: &mut GpuCache,
+        tg: &mut TileGpu,
+        pl: &mut Placing,
+    ) {
+        let batches = std::mem::take(&mut pl.static_batches);
+        if batches.is_empty() {
+            return;
+        }
+        let mut remap: HashMap<u32, u32> = HashMap::new();
+        for ((cx, cy, _look, omsi_caster, _phase_u8, one_sided), mut bucket) in batches {
+            let render_phase = bucket.render_phase;
+            if bucket.items.len() == 1 && bucket.items[0].single_range {
+                let item = bucket.items.pop().unwrap();
+                let i = instance!(gpu, renderer, scene, tg; renderer.add_instance(
+                    scene,
+                    item.mesh_id,
+                    item.pos,
+                    item.xf,
+                    item.mats
+                ));
+                renderer.set_omsi_caster(scene, i, omsi_caster);
+                if let Some(inst) = scene.instances.get_mut(i) {
+                    inst.render_phase = render_phase;
+                }
+                continue;
+            }
+            let z_avg = bucket.items.iter().map(|it| it.pos.z).sum::<f64>()
+                / bucket.items.len().max(1) as f64;
+            let cell_origin = DVec3::new((cx as f64 + 0.5) * 64.0, (cy as f64 + 0.5) * 64.0, z_avg);
+            let total_indices: usize = bucket.items.iter().map(|it| it.count as usize).sum();
+            let mut positions = Vec::with_capacity(total_indices / 2);
+            let mut normals = Vec::with_capacity(total_indices / 2);
+            let mut uvs = Vec::with_capacity(total_indices / 2);
+            let mut indices = Vec::with_capacity(total_indices);
+            for item in &bucket.items {
+                let Some((mdata, _, _)) = item.ot.meshes.get(item.mi) else {
+                    continue;
+                };
+                let start = item.first as usize;
+                let end = (start + item.count as usize).min(mdata.indices.len());
+                if start >= end {
+                    continue;
+                }
+                let offset = (item.pos - cell_origin).as_vec3();
+                let n_mat = glam::Mat3::from_mat4(item.xf).inverse().transpose();
+                remap.clear();
+                for &idx in &mdata.indices[start..end] {
+                    let mapped = *remap.entry(idx).or_insert_with(|| {
+                        let new_i = positions.len() as u32;
+                        let vi = idx as usize;
+                        let p = mdata.positions.get(vi).copied().unwrap_or(glam::Vec3::ZERO);
+                        let n = mdata.normals.get(vi).copied().unwrap_or(glam::Vec3::Z);
+                        let uv = mdata.uvs.get(vi).copied().unwrap_or(glam::Vec2::ZERO);
+                        positions.push(offset + item.xf.transform_point3(p));
+                        normals.push(n_mat.mul_vec3(n).normalize_or_zero());
+                        uvs.push(uv);
+                        new_i
+                    });
+                    indices.push(mapped);
+                }
+            }
+            if indices.is_empty() {
+                continue;
+            }
+            let merged_len = indices.len() as u32;
+            let merged = MeshData {
+                positions,
+                normals,
+                uvs,
+                indices,
+                ranges: vec![(0, merged_len, 0)],
+                one_sided,
+            };
+            let id = gpu.add_mesh(renderer, scene, &merged);
+            scene.meshes[id].source = Some("static scenery cell batch".to_string());
+            tg.meshes.push(id);
+            let i = instance!(gpu, renderer, scene, tg; renderer.add_instance(
+                scene,
+                id,
+                cell_origin,
+                Mat4::IDENTITY,
+                vec![bucket.mat_id]
+            ));
+            renderer.set_omsi_caster(scene, i, omsi_caster);
+            if let Some(inst) = scene.instances.get_mut(i) {
+                inst.render_phase = render_phase;
             }
         }
     }
