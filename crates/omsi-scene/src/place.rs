@@ -945,7 +945,16 @@ impl World {
             }
             (rest, batch_ground_splines(ground))
         };
-        let splines = batch_static_splines(splines);
+        let mut blend_cache: HashMap<(PathBuf, String), bool> = HashMap::new();
+        let splines = batch_static_splines_with(splines, |ty, file| {
+            let key = (ty.dir.clone(), file.to_string());
+            *blend_cache.entry(key).or_insert_with(|| {
+                let dirs = self.texture_dirs(&self.root, &ty.dir);
+                let dirs: Vec<&Path> = dirs.iter().map(|p| p.as_path()).collect();
+                let found = omsi_texture::find_texture(file, &dirs);
+                file_can_blend(found.as_deref(), file)
+            })
+        });
         (splines, ground_splines)
     }
 }

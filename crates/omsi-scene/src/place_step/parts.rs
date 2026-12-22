@@ -70,7 +70,80 @@ pub(super) fn object_meshes(
             {
                 id
             } else {
-                let id = gpu.add_mesh(renderer, scene, &terrain_rest(src, &slots));
+                let mut rest = terrain_rest(src, &slots);
+                // Coalesce static material-slot ranges that share an identical resolved
+                // `mat.look()` (e.g. crossings with `[terrainmapping]` grass strips plus
+                // hundreds of repeated road/pavement slots like `mtr_BT_road_.sco`).
+                let mats_for_slot = if level == 0 {
+                    mesh_list.get(mi).map(|m| m.1.as_slice())
+                } else {
+                    type_lods
+                        .get(level - 1)
+                        .and_then(|l| l.2.get(mi))
+                        .map(|m| m.1.as_slice())
+                };
+                if let Some(mats) = mats_for_slot.filter(|m| {
+                    rest.ranges.len() > 1
+                        && !m.is_empty()
+                        && ot.dynamic_textures.is_empty()
+                        && ot.model.text_textures.is_empty()
+                        && ot.model.html_textures.is_empty()
+                        && gpu.types[&tkey].variants.is_empty()
+                        && !ot.paint
+                }) {
+                    let mut pinned = vec![false; mats.len()];
+                    if level == 0 {
+                        if let Some((_, o3d_mats, overrides)) = ot.meshes.get(mi) {
+                            for o in overrides {
+                                if let Some(s) = omsi_sim::vehicle::override_slot(o3d_mats, o)
+                                    .filter(|&s| s < pinned.len())
+                                {
+                                    if o.item
+                                        || o.freetex.is_some()
+                                        || o.use_text_texture.is_some()
+                                        || o.use_script_texture.is_some()
+                                        || o.change.is_some()
+                                        || o.nightmap.is_some()
+                                    {
+                                        pinned[s] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut canonical: Vec<u32> = (0..mats.len() as u32).collect();
+                    let mut by_look: HashMap<u32, u32> = HashMap::new();
+                    let mut merged_any = false;
+                    for (s, &mat_id) in mats.iter().enumerate() {
+                        if pinned[s] {
+                            continue;
+                        }
+                        let Some(mat) = scene.materials.get(mat_id) else {
+                            continue;
+                        };
+                        let look = mat.look();
+                        if let Some(&first_slot) = by_look.get(&look) {
+                            canonical[s] = first_slot;
+                            merged_any = true;
+                        } else {
+                            by_look.insert(look, s as u32);
+                        }
+                    }
+                    if !merged_any {
+                        for (i, r) in rest.ranges.iter().enumerate() {
+                            if rest.ranges[..i].iter().any(|prev| prev.2 == r.2) {
+                                merged_any = true;
+                                break;
+                            }
+                        }
+                    }
+                    if merged_any {
+                        rest = rest.coalesce_by_slot_map(|s| {
+                            canonical.get(s as usize).copied().unwrap_or(s)
+                        });
+                    }
+                }
+                let id = gpu.add_mesh(renderer, scene, &rest);
                 scene.meshes[id].source = Some(ot.sco.path.display().to_string());
                 if let Some(t) = gpu.types.get_mut(&tkey) {
                     t.terrain_rest.push(((level, mi), id));
