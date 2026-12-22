@@ -22,6 +22,7 @@ pub(crate) struct ShadowPlan {
     pub draw_shadows: bool,
     pub redraw_near: bool,
     pub redraw_far: bool,
+    pub redraw_close: bool,
     pub light_view_proj: Mat4,
     pub light_view_proj_far: Mat4,
     pub light_view_proj_close: Mat4,
@@ -71,6 +72,9 @@ impl ShadowPhase {
     pub(crate) fn near_due(self) -> bool {
         self.0 % 2 == 0
     }
+    pub(crate) fn close_due(self) -> bool {
+        self.0 % 2 == 1
+    }
     pub(crate) fn far_due(self) -> bool {
         self.0 % 4 == 1
     }
@@ -118,6 +122,7 @@ impl Renderer {
                 draw_shadows: false,
                 redraw_near: false,
                 redraw_far: false,
+                redraw_close: false,
                 light_view_proj: near,
                 light_view_proj_far: far,
                 light_view_proj_close: close,
@@ -177,14 +182,35 @@ impl Renderer {
             ));
             near_m
         };
-        let light_view_proj_close = shared_xr_shadows
-            .map(|(_, _, _, _, close)| close)
-            .unwrap_or_else(|| {
-                light_matrix(
-                    SHADOW_RANGE_CLOSE,
-                    self.options.shadow_size.min(SHADOW_CLOSE_MAX),
-                )
-            });
+        let close_wanted = light_matrix(
+            SHADOW_RANGE_CLOSE,
+            self.options.shadow_size.min(SHADOW_CLOSE_MAX),
+        );
+        let (close_m, close_origin, close_sun) = self.shadows.shadow_close_cache.get();
+        let close_jumped =
+            (close_m.project_point3(cam_rel) - close_wanted.project_point3(cam_rel)).length()
+                > 0.02;
+        let redraw_close = draw_shadows
+            && (phase.close_due()
+                || close_jumped
+                || close_m == Mat4::IDENTITY
+                || close_origin != scene.render_origin
+                || close_sun.dot(sun) < 0.99999
+                || f.env.shadow_near_every_frame);
+        let light_view_proj_close = if let Some((_, _, _, _, close)) = shared_xr_shadows {
+            close
+        } else if !shadows {
+            close_wanted
+        } else if redraw_close {
+            if f.with_overlays && projection.is_none() {
+                self.shadows
+                    .shadow_close_cache
+                    .set((close_wanted, scene.render_origin, sun));
+            }
+            close_wanted
+        } else {
+            close_m
+        };
         // The far cascade (700 m, metre-sized texels) is drawn every 4th frame (one of the
         // frames that keep the near cascade, see `ShadowPhase`), or at once
         // when the camera has left the middle of the one drawn, the sun has moved or the
@@ -227,11 +253,6 @@ impl Renderer {
                 .set((far_m, far_age + 1, far_origin, far_sun));
             far_m
         };
-        if shadows && f.with_overlays && projection.is_none() {
-            self.shadows
-                .shadow_close_cache
-                .set((light_view_proj_close, scene.render_origin, sun));
-        }
         if projection.is_some() && !second_eye && shadows {
             self.shadows.xr_shadow_cache.set(Some((
                 scene.render_origin,
@@ -268,6 +289,7 @@ impl Renderer {
             draw_shadows,
             redraw_near,
             redraw_far,
+            redraw_close,
             light_view_proj,
             light_view_proj_far,
             light_view_proj_close,
@@ -331,16 +353,16 @@ impl Renderer {
         let active = [
             draw_shadows && redraw_near,
             draw_shadows && redraw_far,
-            draw_shadows,
+            draw_shadows && sh.redraw_close,
         ];
         let boxes = [
-            (SHADOW_RANGE, light_view_proj, 0.4f32),
+            (SHADOW_RANGE, light_view_proj, 0.80f32),
             (
                 SHADOW_RANGE_FAR,
                 light_view_proj_far,
                 far_min_radius(self.options.distant_shadows),
             ),
-            (SHADOW_RANGE_CLOSE, light_view_proj_close, 0.1),
+            (SHADOW_RANGE_CLOSE, light_view_proj_close, 0.35),
         ];
         // (the precipitation's roof map: what stands over the ground round the camera)
         let precip_box = sh.precip;

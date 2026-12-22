@@ -214,10 +214,17 @@ impl Renderer {
         shadow_batches: &[Vec<Batch>; SHADOW_LISTS],
         timers: &mut PassTimers,
     ) {
-        let (draw_shadows, redraw_near, redraw_far) =
-            (sh.draw_shadows, sh.redraw_near, sh.redraw_far);
+        let (draw_shadows, redraw_near, redraw_close, redraw_far) = (
+            sh.draw_shadows,
+            sh.redraw_near,
+            sh.redraw_close,
+            sh.redraw_far,
+        );
         for cascade in [0usize, 1] {
-            if !draw_shadows || (cascade == 1 && !redraw_far) {
+            if !draw_shadows
+                || (cascade == 0 && !redraw_near && !redraw_close)
+                || (cascade == 1 && !redraw_far)
+            {
                 continue;
             }
             let view = if cascade == 0 {
@@ -226,6 +233,7 @@ impl Renderer {
                 &self.shadows.shadow_view_far
             };
             let keep_near = cascade == 0 && !redraw_near;
+            let keep_close = cascade == 0 && !redraw_close;
             // (the far map keeps the street lamps' tiles under it when they are kept)
             let keep_lamps = cascade == 1
                 && self
@@ -241,7 +249,7 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view,
                     depth_ops: Some(wgpu::Operations {
-                        load: if keep_near || keep_lamps {
+                        load: if keep_near || keep_close || keep_lamps {
                             wgpu::LoadOp::Load
                         } else {
                             wgpu::LoadOp::Clear(1.0)
@@ -266,21 +274,31 @@ impl Renderer {
             if cascade == 0 {
                 // the atlas: near cascade on the left half, close cascade on the right
                 let sz = self.options.shadow_size as f32;
-                pass.set_viewport(0.0, 0.0, sz, sz, 0.0, 1.0);
-                encode_batches(&mut pass, scene, &shadow_batches[0], |pipe| {
-                    &self.shadows.shadow_pipelines[pipe as usize]
-                });
-                let csz = self.options.shadow_size.min(SHADOW_CLOSE_MAX) as f32;
-                pass.set_viewport(sz, 0.0, csz, csz, 0.0, 1.0);
-                if keep_near {
-                    // (the near half is last frame's: only the close part is cleared)
-                    pass.set_pipeline(&self.shadows.shadow_clear_pipeline);
-                    pass.draw(0..3, 0..1);
-                    pass.set_bind_group(0, scene.shadow_bind_group.as_ref().unwrap(), &[]);
+                if redraw_near {
+                    pass.set_viewport(0.0, 0.0, sz, sz, 0.0, 1.0);
+                    if keep_close {
+                        // (the close half is last frame's: only the near part is cleared)
+                        pass.set_pipeline(&self.shadows.shadow_clear_pipeline);
+                        pass.draw(0..3, 0..1);
+                        pass.set_bind_group(0, scene.shadow_bind_group.as_ref().unwrap(), &[]);
+                    }
+                    encode_batches(&mut pass, scene, &shadow_batches[0], |pipe| {
+                        &self.shadows.shadow_pipelines[pipe as usize]
+                    });
                 }
-                encode_batches(&mut pass, scene, &shadow_batches[2], |pipe| {
-                    &self.shadows.shadow_pipelines[4 + pipe as usize]
-                });
+                if redraw_close {
+                    let csz = self.options.shadow_size.min(SHADOW_CLOSE_MAX) as f32;
+                    pass.set_viewport(sz, 0.0, csz, csz, 0.0, 1.0);
+                    if keep_near {
+                        // (the near half is last frame's: only the close part is cleared)
+                        pass.set_pipeline(&self.shadows.shadow_clear_pipeline);
+                        pass.draw(0..3, 0..1);
+                        pass.set_bind_group(0, scene.shadow_bind_group.as_ref().unwrap(), &[]);
+                    }
+                    encode_batches(&mut pass, scene, &shadow_batches[2], |pipe| {
+                        &self.shadows.shadow_pipelines[4 + pipe as usize]
+                    });
+                }
             } else {
                 let sz = self.options.shadow_size as f32;
                 pass.set_viewport(0.0, 0.0, sz, sz, 0.0, 1.0);
