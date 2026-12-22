@@ -30,6 +30,12 @@ impl Renderer {
                 start.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0),
             )
         };
+        let finish_opt = |encoder: Option<wgpu::CommandEncoder>| {
+            encoder.map_or((None, 0.0), |e| {
+                let (c, s) = finish(e);
+                (Some(c), s)
+            })
+        };
         let (shadow_commands, prepass_commands, part_commands, commands, finish_times) =
             if let (true, Some(pool)) =
                 (big, use_pool.then(|| self.encoding_pool.as_ref()).flatten())
@@ -38,35 +44,63 @@ impl Renderer {
                 // for a helper the system has not run yet to finish the one it was given.
                 let caller = std::thread::current().id();
                 let parts = main_parts.len();
-                let jobs: Vec<std::sync::Mutex<Option<wgpu::CommandEncoder>>> =
-                    [encoder, shadow_encoder, prepass_encoder]
-                        .into_iter()
-                        .chain(main_parts)
-                        .map(|e| std::sync::Mutex::new(Some(e)))
-                        .collect();
-                let start = profiling.then(std::time::Instant::now);
-                let done = run_parts(Some(pool), jobs.len(), |k| {
-                    let e = jobs[k]
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                        .expect("an encoder finished twice");
-                    let (c, secs) = finish(e);
-                    (c, secs, std::thread::current().id() == caller)
+                let mut jobs: Vec<std::sync::Mutex<Option<wgpu::CommandEncoder>>> =
+                    Vec::with_capacity(3 + parts);
+                jobs.push(std::sync::Mutex::new(Some(encoder)));
+                let shadow_idx = shadow_encoder.map(|e| {
+                    let i = jobs.len();
+                    jobs.push(std::sync::Mutex::new(Some(e)));
+                    i
                 });
+                let prepass_idx = prepass_encoder.map(|e| {
+                    let i = jobs.len();
+                    jobs.push(std::sync::Mutex::new(Some(e)));
+                    i
+                });
+                let parts_start = jobs.len();
+                for e in main_parts {
+                    jobs.push(std::sync::Mutex::new(Some(e)));
+                }
+                let start = profiling.then(std::time::Instant::now);
+                let mut done: Vec<Option<(wgpu::CommandBuffer, f64, bool)>> =
+                    run_parts(Some(pool), jobs.len(), |k| {
+                        let e = jobs[k]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .expect("an encoder finished twice");
+                        let (c, secs) = finish(e);
+                        Some((c, secs, std::thread::current().id() == caller))
+                    });
                 // (what this thread spent waiting: the whole less the encoders it finished itself)
                 let wait = start.map_or(0.0, |start| {
-                    let own: f64 = done.iter().filter(|d| d.2).map(|d| d.1).sum();
+                    let own: f64 = done
+                        .iter()
+                        .flatten()
+                        .filter(|d| d.2)
+                        .map(|d| d.1)
+                        .sum();
                     (start.elapsed().as_secs_f64() - own).max(0.0)
                 });
-                let mut done = done.into_iter();
-                let (commands, main_secs, _) = done.next().expect("the picture's encoder");
-                let shadow = done.next().expect("the shadows' encoder");
-                let (shadow_commands, shadow_secs, _) = shadow;
-                let prepass = done.next().expect("the prepass's encoder");
-                let (prepass_commands, prepass_secs, _) = prepass;
+                let (commands, main_secs, _) = done[0].take().expect("the picture's encoder");
+                let (shadow_commands, shadow_secs) = match shadow_idx {
+                    Some(i) => {
+                        let (c, s, _) = done[i].take().expect("the shadows' encoder");
+                        (Some(c), s)
+                    }
+                    None => (None, 0.0),
+                };
+                let (prepass_commands, prepass_secs) = match prepass_idx {
+                    Some(i) => {
+                        let (c, s, _) = done[i].take().expect("the prepass's encoder");
+                        (Some(c), s)
+                    }
+                    None => (None, 0.0),
+                };
                 let mut part_secs = 0.0;
-                let part_commands: Vec<wgpu::CommandBuffer> = done
+                let part_commands: Vec<wgpu::CommandBuffer> = done[parts_start..]
+                    .iter_mut()
+                    .filter_map(Option::take)
                     .map(|(commands, secs, _)| {
                         part_secs += secs;
                         commands
@@ -83,20 +117,30 @@ impl Renderer {
             } else if big {
                 std::thread::scope(|scope| {
                     let finish = &finish;
-                    let shadow = scope.spawn(move || finish(shadow_encoder));
-                    let prepass = scope.spawn(move || finish(prepass_encoder));
+                    let shadow = shadow_encoder.map(|e| scope.spawn(move || finish(e)));
+                    let prepass = prepass_encoder.map(|e| scope.spawn(move || finish(e)));
                     let parts: Vec<_> = main_parts
                         .into_iter()
                         .map(|e| scope.spawn(move || finish(e)))
                         .collect();
                     let (commands, main_secs) = finish(encoder);
                     let wait = profiling.then(std::time::Instant::now);
-                    let (shadow_commands, shadow_secs) =
-                        shadow.join().expect("command encoding thread");
+                    let (shadow_commands, shadow_secs) = match shadow {
+                        Some(h) => {
+                            let (c, s) = h.join().expect("command encoding thread");
+                            (Some(c), s)
+                        }
+                        None => (None, 0.0),
+                    };
                     let shadow_wait = wait.map_or(0.0, |t| t.elapsed().as_secs_f64());
                     let wait = profiling.then(std::time::Instant::now);
-                    let (prepass_commands, prepass_secs) =
-                        prepass.join().expect("command encoding thread");
+                    let (prepass_commands, prepass_secs) = match prepass {
+                        Some(h) => {
+                            let (c, s) = h.join().expect("command encoding thread");
+                            (Some(c), s)
+                        }
+                        None => (None, 0.0),
+                    };
                     let mut part_secs = 0.0;
                     let part_commands = parts
                         .into_iter()
@@ -123,8 +167,8 @@ impl Renderer {
                     )
                 })
             } else {
-                let (shadow, shadow_secs) = finish(shadow_encoder);
-                let (prepass, prepass_secs) = finish(prepass_encoder);
+                let (shadow, shadow_secs) = finish_opt(shadow_encoder);
+                let (prepass, prepass_secs) = finish_opt(prepass_encoder);
                 let mut part_secs = 0.0;
                 let parts = main_parts
                     .into_iter()
@@ -172,7 +216,8 @@ impl Renderer {
         self.queue.submit(
             self.take_deferred_commands()
                 .into_iter()
-                .chain([shadow_commands, prepass_commands])
+                .chain(shadow_commands)
+                .chain(prepass_commands)
                 .chain(part_commands)
                 .chain([commands]),
         );

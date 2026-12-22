@@ -24,6 +24,9 @@ pub struct SurfaceState<'w> {
     /// It was asked for and could not start, or gave up: not tried again until it is turned
     /// off and on.
     generation_refused: bool,
+    /// Cached `surface.get_capabilities(adapter).present_modes` when `OMSI_PRESENT_MODE` is set
+    /// (`set_vsync` runs every frame; querying Vulkan surface capabilities per frame costs ~2 ms).
+    present_modes: Option<Vec<wgpu::PresentMode>>,
 }
 
 /// The window's next picture, as `wgpu::CurrentSurfaceTexture` names the cases.
@@ -270,6 +273,7 @@ impl<'w> SurfaceState<'w> {
             kind: frame_generation,
             generation: None,
             generation_refused: false,
+            present_modes: modes,
         })
     }
 
@@ -313,6 +317,7 @@ impl<'w> SurfaceState<'w> {
             kind: frame_generation,
             generation: None,
             generation_refused: false,
+            present_modes: None,
         })
     }
 
@@ -535,8 +540,10 @@ impl<'w> SurfaceState<'w> {
     }
 
     pub fn set_vsync(&mut self, renderer: &Renderer, enabled: bool, capped: bool) {
-        let modes = listed_modes(&self.surface, renderer);
-        let mode = present_mode(enabled, capped, modes.as_deref());
+        if self.present_modes.is_none() && omsi_cfg::flags::OMSI_PRESENT_MODE.var().is_some() {
+            self.present_modes = listed_modes(&self.surface, renderer);
+        }
+        let mode = present_mode(enabled, capped, self.present_modes.as_deref());
         if self.config.present_mode == mode || renderer.device_lost().is_some() {
             return;
         }

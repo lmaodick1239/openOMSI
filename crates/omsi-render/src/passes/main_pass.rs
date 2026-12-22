@@ -90,11 +90,19 @@ impl Renderer {
         let presurface_prefill = plan.presurface_prefill(self, f);
         // GL replays commands through one context; splitting the render pass adds
         // framebuffer transitions and attachment reloads without parallel GPU execution.
-        let parts = if !cfg!(any(target_os = "macos", target_os = "ios"))
-            && !crate::gl_backend()
-            && main_bundles.len() >= 2
-            && f.env.main_split
-        {
+        // On desktop DX12, splitting the main view's bundles across two encoders lets
+        // `finish_and_submit` finalize both halves in parallel. On Vulkan, command finishing
+        // is already fast enough that the extra MSAA color+depth store/reload between split
+        // render passes (+0.35-0.45 ms GPU) hurts GPU-bound frames; keep Vulkan unsplit
+        // unless `OMSI_MAIN_SPLIT=1` is explicitly requested. Keep mirrors unsplit too.
+        let desktop_split = !cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android"
+        )) && !crate::gl_backend()
+            && (f.env.main_split
+                || (f.with_overlays && !self.adapter_name.ends_with(" (Vulkan)")));
+        let parts = if desktop_split && main_bundles.len() >= 2 {
             main_bundles.len().min(2)
         } else {
             1
