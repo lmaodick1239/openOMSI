@@ -553,6 +553,74 @@ impl Renderer {
         }));
     }
 
+    pub(crate) fn use_mdi(&self) -> bool {
+        self.device.features().contains(
+            wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | wgpu::Features::INDIRECT_FIRST_INSTANCE,
+        )
+    }
+
+    /// Upload indirect draw arguments for `multi_draw_indexed_indirect` when supported.
+    pub(crate) fn upload_indirect_args(
+        &self,
+        scene: &mut Scene,
+        plan: &crate::passes::batch::DrawPlan,
+        shadow_batches: &[Vec<crate::frame_plan::Batch>; crate::SHADOW_LISTS],
+        include_main: bool,
+    ) -> Option<crate::frame_plan::IndirectOffsets> {
+        if !self.use_mdi() {
+            return None;
+        }
+        let scratch = &mut scene.indirect_scratch;
+        scratch.clear();
+        let push = |scratch: &mut Vec<crate::frame_plan::DrawIndexedIndirectArgs>,
+                    batches: &[crate::frame_plan::Batch]|
+         -> u32 {
+            let start = scratch.len() as u32;
+            scratch.extend(batches.iter().map(|b| {
+                let m = &scene.meshes[b.mesh as usize];
+                crate::frame_plan::DrawIndexedIndirectArgs {
+                    index_count: b.count,
+                    instance_count: b.instances.end.saturating_sub(b.instances.start),
+                    first_index: m.first_index + b.first,
+                    base_vertex: m.base_vertex,
+                    first_instance: b.instances.start,
+                }
+            }));
+            start
+        };
+        let main = if include_main {
+            push(scratch, &plan.main_batches)
+        } else {
+            0
+        };
+        let cab = push(scratch, &plan.cab_batches);
+        let mut shadow = [0u32; crate::SHADOW_LISTS];
+        for (k, sb) in shadow_batches.iter().enumerate() {
+            shadow[k] = push(scratch, sb);
+        }
+        if scratch.is_empty() {
+            return None;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(scratch);
+        let fits = scene
+            .indirect_buf
+            .as_ref()
+            .is_some_and(|b| b.size() >= bytes.len() as u64);
+        if !fits {
+            let cap = (bytes.len() as u64 * 3 / 2).max(256 << 10).div_ceil(4) * 4;
+            scene.indirect_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("draw indirect args"),
+                size: cap,
+                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buf) = scene.indirect_buf.as_ref() {
+            self.queue.write_buffer(buf, 0, bytes);
+        }
+        Some(crate::frame_plan::IndirectOffsets { main, cab, shadow })
+    }
+
     /// Upload the frame's draw list, growing its buffer (and the bind groups that hold it)
     /// when it no longer fits.
     pub(crate) fn upload_draw_list(&self, scene: &mut Scene, list: &[u32]) {

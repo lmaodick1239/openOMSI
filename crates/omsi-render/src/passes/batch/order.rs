@@ -6,16 +6,35 @@ use super::*;
 /// A depth band rather than exact distance avoids continuous reordering as the camera moves.
 const BAND_METRES: f32 = 32.0;
 
-pub(super) struct DepthBands(HashMap<u32, u32>);
+pub(super) struct DepthBands(Vec<u32>);
 
 impl DepthBands {
     pub(super) fn new(scene: &Scene, visible: &[(usize, f32, bool)]) -> Self {
-        let mut bands = HashMap::new();
         if !omsi_cfg::flags::OMSI_OPAQUE_DEPTH_SORT.is_set()
             || omsi_cfg::flags::OMSI_NO_OPAQUE_DEPTH_SORT.is_set()
         {
-            return Self(bands);
+            return Self(Vec::new());
         }
+        let mut max_entry = 0usize;
+        for &(i, _, _) in visible {
+            let inst = &scene.instances[i];
+            if inst.ordered
+                || inst.surface
+                || inst.presurface
+                || inst.decal
+                || inst.surface_bias
+                || inst.ground_layer
+            {
+                continue;
+            }
+            for &(_, _, slot) in &scene.meshes[inst.mesh].ranges {
+                max_entry = max_entry.max((inst.base + slot) as usize + 1);
+            }
+        }
+        if max_entry == 0 {
+            return Self(Vec::new());
+        }
+        let mut bands = vec![u32::MAX; max_entry];
         for &(i, z, inside) in visible {
             let inst = &scene.instances[i];
             if inst.ordered
@@ -33,7 +52,7 @@ impl DepthBands {
                 (z.max(0.0) / BAND_METRES) as u32
             };
             for &(_, _, slot) in &scene.meshes[inst.mesh].ranges {
-                bands.insert(inst.base + slot, band);
+                bands[(inst.base + slot) as usize] = band;
             }
         }
         Self(bands)
@@ -42,8 +61,9 @@ impl DepthBands {
     fn band(&self, list: &[u32], batch: &Batch) -> Option<u32> {
         list.get(batch.instances.start as usize..batch.instances.end as usize)?
             .iter()
-            .try_fold(u32::MAX, |near, entry| {
-                self.0.get(entry).map(|&band| near.min(band))
+            .try_fold(u32::MAX, |near, &entry| {
+                let b = *self.0.get(entry as usize)?;
+                (b != u32::MAX).then(|| near.min(b))
             })
     }
 
@@ -104,7 +124,7 @@ mod tests {
 
     #[test]
     fn opaque_colour_order_preserves_material_runs() {
-        let bands = DepthBands(HashMap::from([(0, 8), (1, 4), (2, 1), (3, 0)]));
+        let bands = DepthBands(vec![8, 4, 1, 0]);
         let mut batches = [batch(0, 0), batch(0, 1), batch(0, 2), batch(0, 3)];
         batches[2].material = 1;
         batches[3].material = 1;
@@ -115,7 +135,7 @@ mod tests {
 
     #[test]
     fn opaque_order_respects_barriers_and_pipeline_runs() {
-        let bands = DepthBands(HashMap::from([(0, 5), (1, 1), (3, 4), (4, 0), (5, 1)]));
+        let bands = DepthBands(vec![5, 1, u32::MAX, 4, 0, 1]);
         let mut batches = [
             batch(0, 0),
             batch(0, 1),

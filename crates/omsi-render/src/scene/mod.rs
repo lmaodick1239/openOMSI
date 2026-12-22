@@ -269,6 +269,10 @@ pub struct Scene {
     pub(crate) draw_buf: Option<GpuArray>,
     /// Last uploaded draw indices, including mirror and other auxiliary views.
     pub(crate) draw_sent: Vec<u32>,
+    /// Per-view indirect draw arguments for `multi_draw_indexed_indirect` when supported.
+    pub(crate) indirect_buf: Option<wgpu::Buffer>,
+    /// Reusable CPU staging list for `indirect_buf`.
+    pub(crate) indirect_scratch: Vec<crate::frame_plan::DrawIndexedIndirectArgs>,
     pub(crate) camera_bind_group: Option<wgpu::BindGroup>,
     /// Which snow track field `camera_bind_group` binds (see `LightRes::snow_track_made`).
     pub(crate) snow_track_seen: u32,
