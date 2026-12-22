@@ -413,12 +413,12 @@ impl Renderer {
         // ground layers never write depth while composing: an alpha-zero junction
         // texel otherwise blocks a later opaque grass spline and exposes the sky
         // wherever that spline's prepass already rejected the terrain underneath.
-        let mut main_batches: Vec<Batch> = Vec::new();
+        let mut main_batches: Vec<Batch> = Vec::with_capacity(visible.len());
         let mut presurface_batch_end = 0;
         let mut terrain_blends = 0..0;
         // the blended (and, drawn in model order, all) slots of the vehicle the camera is in
-        let mut cab_batches: Vec<Batch> = Vec::new();
-        let mut cab_items: Vec<DrawItem> = Vec::new();
+        let mut cab_batches: Vec<Batch> = Vec::with_capacity(256);
+        let mut cab_items: Vec<DrawItem> = Vec::with_capacity(256);
         let mut main_draws = [0usize; 2];
         // Keep mesh/material order here: an excavation's floor is drawn before its
         // invisible cover writes depth. Sorting its blended cover after the terrain
@@ -680,7 +680,7 @@ impl Renderer {
         // Only mutually blended draws change composition order here. Opaque depth
         // remains authoritative; the EN92/O530 silhouette A/B was pixel-identical.
         let near_by_origin = if self.blend_by_origin {
-            HashMap::new()
+            hashbrown::HashMap::new()
         } else {
             nearest_by_origin(blended.iter().filter_map(|&i| {
                 let inst = &scene.instances[i];

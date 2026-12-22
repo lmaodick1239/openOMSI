@@ -15,9 +15,11 @@ pub(crate) fn origin_key(origin: DVec3) -> [u64; 3] {
 /// window nearest the camera). Full coordinates and the existing float equality apply.
 pub(crate) fn nearest_by_origin(
     items: impl IntoIterator<Item = (DVec3, f32)>,
-) -> HashMap<[u64; 3], f32> {
-    let mut out: HashMap<[u64; 3], f32> = HashMap::new();
-    for (origin, d) in items {
+) -> hashbrown::HashMap<[u64; 3], f32> {
+    let iter = items.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out: hashbrown::HashMap<[u64; 3], f32> = hashbrown::HashMap::with_capacity(lower);
+    for (origin, d) in iter {
         // NaN origins never compared equal in the old lookup either.
         if origin.is_nan() {
             continue;
@@ -121,38 +123,44 @@ pub(crate) fn batch_items(
         if pipe_shift + 8 <= 64 {
             // one number a draw sorts twice as fast as comparing the fields, and grouping by
             // mesh page within each (pipe, look) maximizes multi-draw indirect runs
-            let mut keys: Vec<(u64, u32, u32)> = items
-                .iter()
-                .map(|d| {
+            thread_local! {
+                static SORT_KEYS: std::cell::RefCell<Vec<(u64, u32, u32)>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            SORT_KEYS.with(|cell| {
+                let mut keys = cell.borrow_mut();
+                keys.clear();
+                keys.reserve(items.len());
+                keys.extend(items.iter().map(|d| {
                     let key = (d.pipe as u64) << pipe_shift
                         | (d.look as u64) << look_shift
                         | (page_of(d.mesh) as u64) << page_shift
                         | (d.mesh as u64) << mesh_shift
                         | d.range as u64;
                     (key, d.entry, d.material)
-                })
-                .collect();
-            keys.sort_unstable_by_key(|k| k.0);
-            let field =
-                |key: u64, from: u32, to: u32| ((key >> from) & ((1 << (to - from)) - 1)) as u32;
-            let mut k = 0;
-            while k < keys.len() {
-                let (key, _, material) = keys[k];
-                let start = list.len() as u32;
-                while k < keys.len() && keys[k].0 == key {
-                    list.push(keys[k].1);
-                    k += 1;
+                }));
+                keys.sort_unstable_by_key(|k| k.0);
+                let field =
+                    |key: u64, from: u32, to: u32| ((key >> from) & ((1 << (to - from)) - 1)) as u32;
+                let mut k = 0;
+                while k < keys.len() {
+                    let (key, _, material) = keys[k];
+                    let start = list.len() as u32;
+                    while k < keys.len() && keys[k].0 == key {
+                        list.push(keys[k].1);
+                        k += 1;
+                    }
+                    let d = DrawItem {
+                        pipe: (key >> pipe_shift) as u8,
+                        mesh: field(key, mesh_shift, page_shift),
+                        range: field(key, 0, mesh_shift),
+                        material,
+                        look: field(key, look_shift, pipe_shift),
+                        entry: 0,
+                    };
+                    push(&d, start, list);
                 }
-                let d = DrawItem {
-                    pipe: (key >> pipe_shift) as u8,
-                    mesh: field(key, mesh_shift, page_shift),
-                    range: field(key, 0, mesh_shift),
-                    material,
-                    look: field(key, look_shift, pipe_shift),
-                    entry: 0,
-                };
-                push(&d, start, list);
-            }
+            });
             return;
         }
         items.sort_unstable_by_key(|d| (d.pipe, d.look, page_of(d.mesh), d.mesh, d.range));
