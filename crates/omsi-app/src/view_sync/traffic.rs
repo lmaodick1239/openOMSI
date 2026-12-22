@@ -291,13 +291,14 @@ impl Traffic {
             return;
         };
         let dt = snap.drivers_dt().max(1.0 / 120.0);
-        let mut keep: HashSet<u64> = HashSet::new();
+        let mut keep: HashSet<u64> = HashSet::with_capacity(view.drivers.len());
+        let driver_near_sq = DRIVER_NEAR * DRIVER_NEAR;
         for bus in snap.driver_buses() {
             let car = crate::driver::SnapshotBus { snap, bus };
-            let d = (bus.position - eye).length();
+            let d_sq = (bus.position - eye).length_squared();
             keep.insert(bus.id);
             if !view.drivers.contains_key(&bus.id) {
-                if d > DRIVER_NEAR {
+                if d_sq > driver_near_sq {
                     continue;
                 }
                 let figure = match view.driver_pool.pop() {
@@ -490,6 +491,9 @@ impl Traffic {
         if self.lamp_owed.len() > 8192 {
             self.lamp_owed.clear();
         }
+        let lamp_far_sq = 1200.0 * 1200.0;
+        let lamp_near_sq = LAMP_NEAR * LAMP_NEAR;
+        let text_near_sq = TEXT_NEAR * TEXT_NEAR;
         for lamp in world.light_objects.lock().iter_mut() {
             if debug_lamps && lamp.animated {
                 log::info!(
@@ -499,15 +503,15 @@ impl Traffic {
                     near.map(|p| (lamp.pos - p).length()).unwrap_or(0.0)
                 );
             }
-            let dist = near.map(|p| (lamp.pos - p).length()).unwrap_or(0.0);
-            if dist > 1200.0 {
+            let dist_sq = near.map(|p| (lamp.pos - p).length_squared()).unwrap_or(0.0);
+            if dist_sq > lamp_far_sq {
                 continue;
             }
             let key = lamp
                 .script
                 .map(|k| k as usize)
                 .unwrap_or(lamp.parent as usize ^ lamp.index);
-            if dist > LAMP_NEAR && !lamp.animated && !lamp_turn_now(key, self.lamp_turn) {
+            if dist_sq > lamp_near_sq && !lamp.animated && !lamp_turn_now(key, self.lamp_turn) {
                 if lamp.script.is_some() {
                     *self.lamp_owed.entry(key).or_default() += frame_dt;
                 }
@@ -596,7 +600,7 @@ impl Traffic {
                     for (tex, st) in lamp
                         .texts
                         .iter_mut()
-                        .filter(|(_, st)| dist < TEXT_NEAR || st.last_text.is_none())
+                        .filter(|(_, st)| dist_sq < text_near_sq || st.last_text.is_none())
                     {
                         let text = s.str_var(st.def.variable.trim()).to_string();
                         if st.update(&text) {
