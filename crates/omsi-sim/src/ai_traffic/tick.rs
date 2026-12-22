@@ -257,9 +257,11 @@ impl TrafficSim {
     /// over on, where it counts for the oncoming traffic), the cars coming to each junction
     /// lane, the junction lanes each has claimed and the room promised on the exits.
     fn occupancy(&self) -> (ByLane, Coming, ClaimBook) {
-        let mut by_lane: HashMap<usize, Vec<(usize, f32, f32, bool)>> = HashMap::new();
+        let cap = self.cars.len();
+        let mut by_lane: HashMap<usize, Vec<(usize, f32, f32, bool)>> =
+            HashMap::with_capacity(cap);
         // cars coming to a junction lane: (car, distance from its origin to the lane start)
-        let mut coming: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+        let mut coming: HashMap<usize, Vec<(usize, f32)>> = HashMap::with_capacity(cap);
         let mut reservations = ClaimBook::default();
         for (i, c) in self.cars.iter().enumerate() {
             by_lane
@@ -566,7 +568,8 @@ impl TrafficSim {
 
     /// The pedestrians by lane, and the push buttons of the pedestrian lights they come to.
     fn walker_requests(&mut self) -> HashMap<usize, Vec<f32>> {
-        let mut walkers: HashMap<usize, Vec<f32>> = HashMap::new();
+        let mut walkers: HashMap<usize, Vec<f32>> =
+            HashMap::with_capacity(self.walkers.len().min(64));
         for &(l, s) in &self.walkers {
             walkers.entry(l).or_default().push(s);
             let Some(lane) = self.net.lanes.get(l) else {
