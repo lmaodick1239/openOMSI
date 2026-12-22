@@ -15,22 +15,18 @@ const SHADOW_BIAS_CLOSE: f32 = 0.025;
 // within the filter radius (acne), which a big constant bias used to hide. `lvp` is the
 // cascade's light matrix (orthographic, so the map from the world is affine).
 fn shadow_receiver_slope(lvp: mat4x4<f32>, n: vec3<f32>) -> vec2<f32> {
-    let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
-    let t1 = normalize(cross(n, a));
-    let t2 = cross(n, t1);
-    let p1 = (lvp * vec4<f32>(t1, 0.0)).xyz;
-    let p2 = (lvp * vec4<f32>(t2, 0.0)).xyz;
-    // (uv = 0.5 x + 0.5, 0.5 - 0.5 y)
-    let d1 = vec3<f32>(p1.x * 0.5, -p1.y * 0.5, p1.z);
-    let d2 = vec3<f32>(p2.x * 0.5, -p2.y * 0.5, p2.z);
-    let det = d1.x * d2.y - d2.x * d1.y;
-    if (abs(det) < 1e-12) {
+    // Orthographic cascade rows are mutually orthogonal, so the receiver-plane gradient
+    // dz/d(u,v) follows directly from projecting `n` onto the three rows of `lvp`.
+    let rx = vec3<f32>(lvp[0].x, lvp[1].x, lvp[2].x);
+    let ry = vec3<f32>(lvp[0].y, lvp[1].y, lvp[2].y);
+    let rz = vec3<f32>(lvp[0].z, lvp[1].z, lvp[2].z);
+    let nz = dot(n, rz) / max(dot(rz, rz), 1e-12);
+    if (abs(nz) < 1e-6) {
         return vec2<f32>(0.0);
     }
-    let g = vec2<f32>(d1.z * d2.y - d2.z * d1.y, d1.x * d2.z - d2.x * d1.z) / det;
-    // a surface seen edge-on by the sun: keep the slope finite (it is in shadow of itself
-    // there anyway, by its normal)
-    return clamp(g, vec2<f32>(-2.0), vec2<f32>(2.0));
+    let du = -2.0 * (dot(n, rx) / max(dot(rx, rx), 1e-12)) / nz;
+    let dv = 2.0 * (dot(n, ry) / max(dot(ry, ry), 1e-12)) / nz;
+    return clamp(vec2<f32>(du, dv), vec2<f32>(-2.0), vec2<f32>(2.0));
 }
 
 // The filter's half width in texels. A tent of 2 texels covers 4 x 4 texels, two gathers a
@@ -69,24 +65,27 @@ fn shadow_tent_place(uv: vec2<f32>, size: f32, widen: f32) -> vec4<f32> {
 
 // The tent's weights of a gather's four texels starting at `t0` (gather order: (0, 1),
 // (1, 1), (1, 0), (0, 0) of the quad).
-fn shadow_tent_weights(t0: vec2<f32>, p: vec2<f32>, r: f32) -> vec4<f32> {
-    let w0 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(t0 - p) / r);
-    let w1 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(t0 + vec2<f32>(1.0) - p) / r);
+fn shadow_tent_weights(t0: vec2<f32>, p: vec2<f32>, inv_r: f32) -> vec4<f32> {
+    let w0 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(t0 - p) * inv_r);
+    let w1 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(t0 + vec2<f32>(1.0) - p) * inv_r);
     return vec4<f32>(w0.x * w1.y, w1.x * w1.y, w1.x * w0.y, w0.x * w0.y);
 }
 
 fn shadow_tent_near(uv: vec2<f32>, size: f32, origin: vec2<f32>, z: f32, slope: vec2<f32>, widen: f32, bias: f32) -> f32 {
     let dims = vec2<f32>(2.0, 1.0) * shadow_map_size();
+    let inv_dims = vec2<f32>(1.0) / dims;
     let pl = shadow_tent_place(uv, size, widen);
     let k = max(1.0, floor(widen + 0.5));
-    let r = SHADOW_TENT * k;
+    let inv_r = 1.0 / (SHADOW_TENT * k);
+    let slope_texel = slope / size;
+    let z0 = z - bias;
     var sum = 0.0;
     var wsum = 0.0;
     for (var q = 0; q < 4; q = q + 1) {
         let t0 = pl.zw + vec2<f32>(f32(q & 1), f32(q >> 1u)) * 2.0 * k;
-        let a = (origin + t0 + vec2<f32>(1.0)) / dims;
-        let zr = z + dot(slope, (t0 + vec2<f32>(0.5) - pl.xy) / size) - bias;
-        let w = shadow_tent_weights(t0, pl.xy, r);
+        let a = (origin + t0 + vec2<f32>(1.0)) * inv_dims;
+        let zr = z0 + dot(slope_texel, t0 + vec2<f32>(0.5) - pl.xy);
+        let w = shadow_tent_weights(t0, pl.xy, inv_r);
         sum = sum + dot(textureGatherCompare(t_shadow, s_shadow, a, zr), w);
         wsum = wsum + w.x + w.y + w.z + w.w;
     }
@@ -95,16 +94,19 @@ fn shadow_tent_near(uv: vec2<f32>, size: f32, origin: vec2<f32>, z: f32, slope: 
 
 fn shadow_tent_far(uv: vec2<f32>, size: f32, z: f32, slope: vec2<f32>, widen: f32, bias: f32) -> f32 {
     let dims = vec2<f32>(shadow_map_size(), camera.lamp_atlas.z);
+    let inv_dims = vec2<f32>(1.0) / dims;
     let pl = shadow_tent_place(uv, size, widen);
     let k = max(1.0, floor(widen + 0.5));
-    let r = SHADOW_TENT * k;
+    let inv_r = 1.0 / (SHADOW_TENT * k);
+    let slope_texel = slope / size;
+    let z0 = z - bias;
     var sum = 0.0;
     var wsum = 0.0;
     for (var q = 0; q < 4; q = q + 1) {
         let t0 = pl.zw + vec2<f32>(f32(q & 1), f32(q >> 1u)) * 2.0 * k;
-        let a = (t0 + vec2<f32>(1.0)) / dims;
-        let zr = z + dot(slope, (t0 + vec2<f32>(0.5) - pl.xy) / size) - bias;
-        let w = shadow_tent_weights(t0, pl.xy, r);
+        let a = (t0 + vec2<f32>(1.0)) * inv_dims;
+        let zr = z0 + dot(slope_texel, t0 + vec2<f32>(0.5) - pl.xy);
+        let w = shadow_tent_weights(t0, pl.xy, inv_r);
         sum = sum + dot(textureGatherCompare(t_shadow_far, s_shadow, a, zr), w);
         wsum = wsum + w.x + w.y + w.z + w.w;
     }
@@ -139,7 +141,7 @@ fn shadow_close(world: vec3<f32>, n: vec3<f32>, ndl: f32, thin: bool) -> vec2<f3
         return vec2<f32>(1.0, 0.0);
     }
     let radial = distance(world, camera.cam_pos.xyz);
-    let w = 1.0 - smoothstep(range * 0.6, range * 0.9, radial);
+    let w = 1.0 - smoothstep(range * 0.78, range * 0.92, radial);
     if (w <= 0.001) {
         return vec2<f32>(1.0, 0.0);
     }
@@ -156,8 +158,9 @@ fn shadow_close(world: vec3<f32>, n: vec3<f32>, ndl: f32, thin: bool) -> vec2<f3
 // The far map takes the top of its texture (its texels are the texture's first rows); the
 // lamps' tiles lie under it (`LampAtlas` in lights.rs).
 fn shadow_pcf_far(uv: vec2<f32>, z: f32, slope: vec2<f32>, widen: f32) -> f32 {
+    let dims = vec2<f32>(shadow_map_size(), camera.lamp_atlas.z);
     let size = shadow_map_size();
-    return shadow_tent_far(uv, size, z, slope, widen, SHADOW_BIAS_FAR / SHADOW_DEPTH_RANGE);
+    return textureSampleCompareLevel(t_shadow_far, s_shadow, uv * size / dims, z - SHADOW_BIAS_FAR / SHADOW_DEPTH_RANGE);
 }
 
 // The shadow lookup point: pushed off the surface along its normal by about a texel of the
