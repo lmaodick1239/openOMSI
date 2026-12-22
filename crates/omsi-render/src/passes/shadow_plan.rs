@@ -305,8 +305,40 @@ impl Renderer {
         sh: &ShadowPlan,
         list: &mut Vec<u32>,
     ) -> [Vec<Batch>; SHADOW_LISTS] {
+        if let Some(cabin) = f.lamp_shadows.iter().find_map(|l| l.cabin.as_ref()) {
+            self.shadows.cabin_motion.borrow_mut().update(scene, cabin);
+        }
+        let motion = self.shadows.cabin_motion.borrow();
+        let (shadow_batches, lamp_sigs) = Self::plan_shadow_casters_sync(
+            self.encoding_pool.as_ref(),
+            &self.options,
+            scene,
+            f,
+            sh,
+            &motion.still,
+            list,
+        );
+        if let Some(sigs) = lamp_sigs {
+            let mut tiles = self.shadows.lamp_tiles.get();
+            tiles.frame = sigs;
+            self.shadows.lamp_tiles.set(tiles);
+        }
+        shadow_batches
+    }
+
+    /// `Sync` core of [`Self::plan_shadow_casters`] so it can run on a worker thread in
+    /// parallel with main-view culling and draw batching.
+    pub(crate) fn plan_shadow_casters_sync(
+        pool: Option<&rayon::ThreadPool>,
+        options: &RenderOptions,
+        scene: &Scene,
+        f: &FrameCtx,
+        sh: &ShadowPlan,
+        still: &[bool],
+        list: &mut Vec<u32>,
+    ) -> ([Vec<Batch>; SHADOW_LISTS], Option<LampSigs>) {
         let (camera, cam_rel, rt_frame) = (f.camera, f.cam_rel, f.rt_frame);
-        let mirror_shadow_maps = self.options.mirror_shadows || self.options.mirror_enhanced;
+        let mirror_shadow_maps = options.mirror_shadows || options.mirror_enhanced;
         let (moon_shadows, draw_shadows, redraw_near, redraw_far) = (
             sh.moon_shadows,
             sh.draw_shadows,
@@ -324,20 +356,15 @@ impl Renderer {
         // (3..: each street lamp's map, every caster within that lamp's reach under its head;
         // a source embedded in a pole's fixture leaves its own fixture out, see `PointLight::shadow_owner`)
         let mut shadow_batches: [Vec<Batch>; SHADOW_LISTS] = std::array::from_fn(|_| Vec::new());
+        let mut out_sigs: Option<LampSigs> = None;
         let lamp_reaches = |l: &LampShadow, c: Vec3, r: f32| l.reaches(c, r);
         // (a sphere round every lamp's reach, tried first: most of the instances in a lit block
         // are out of all the forty-four maps' reach at once)
         let lamp_union = LampShadow::union_sphere(lamp_shadows);
         let lamp_reach = |c: Vec3, r: f32| {
-            lamp_union.is_none_or(|(uc, ur)| (c - uc).length() < ur + r)
+            lamp_union.is_none_or(|(uc, ur)| (c - uc).length_squared() < (ur + r) * (ur + r))
                 && lamp_shadows.iter().any(|l| lamp_reaches(l, c, r))
         };
-        // (what stands still in the player's vehicle, for its saloon lamps' tiles)
-        if let Some(cabin) = lamp_shadows.iter().find_map(|l| l.cabin.as_ref()) {
-            self.shadows.cabin_motion.borrow_mut().update(scene, cabin);
-        }
-        let motion = self.shadows.cabin_motion.borrow();
-        let still: &[bool] = &motion.still;
         // an instance's screen size as the camera pass measures it for the LOD choice
         let lod_fov = camera.fov_deg.to_radians().max(1e-3);
         let lod_size = |inst: &Instance| -> f32 {
@@ -360,7 +387,7 @@ impl Renderer {
             (
                 SHADOW_RANGE_FAR,
                 light_view_proj_far,
-                far_min_radius(self.options.distant_shadows),
+                far_min_radius(options.distant_shadows),
             ),
             (SHADOW_RANGE_CLOSE, light_view_proj_close, 0.35),
         ];
@@ -373,14 +400,14 @@ impl Renderer {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(3.0);
         // (a copy: the casters are gathered on the worker pool, the renderer is not shared)
-        let omsi_shadow_casters = self.options.omsi_shadow_casters;
+        let omsi_shadow_casters = options.omsi_shadow_casters;
         // (the lists are filled in place, block after block of the instances: a fresh list
         // per block was a few hundred small allocations a frame and every item copied twice)
         // (what each street lamp's tile draws, summed up: the tile is kept while it stays the
         // same, see `LampTiles`; bending foliage changes every frame)
         let windy = f.lighting.windy_trees;
         let casters = |span: std::ops::Range<usize>,
-                       out: &mut [Vec<DrawItem>; SHADOW_LISTS],
+                       out: &mut [Vec<DrawItem>],
                        ranges: &mut Vec<(u8, u32, u32, usize, u32)>,
                        sig: &mut LampSigs| {
             let first = span.start;
@@ -617,53 +644,79 @@ impl Renderer {
         };
         if active.iter().any(|a| *a) || !lamp_shadows.is_empty() || precip_box.is_some() {
             let n = scene.instances.len();
-            let parts = instance_parts(self.encoding_pool.as_ref(), n);
+            let parts = instance_parts(pool, n);
             let chunk = n.div_ceil(parts).div_ceil(CULL_BLOCK) * CULL_BLOCK;
             let blocks = Self::cull_blocks(scene);
             let lit = |b: usize| {
                 blocks.as_ref().is_none_or(|bl| {
                     let (c, r) = bl[b];
-                    lamp_reach(c, r)
+                    (!lamp_shadows.is_empty() && lamp_reach(c, r))
                         || precip_box.is_some_and(|pm| {
                             let lc = pm.project_point3(c);
                             let rr = r / PRECIP_RANGE;
                             lc.x.abs() <= 1.0 + rr && lc.y.abs() <= 1.0 + rr
                         })
                         || boxes.iter().enumerate().any(|(k, &(range, lvp, _))| {
+                            if !active[k] {
+                                return false;
+                            }
                             let lc = lvp.project_point3(c);
                             let rr = r / range;
-                            active[k] && lc.x.abs() <= 1.0 + rr && lc.y.abs() <= 1.0 + rr
+                            lc.x.abs() <= 1.0 + rr && lc.y.abs() <= 1.0 + rr
                         })
                 })
             };
+            let sun_only = lamp_shadows.is_empty() && precip_box.is_none();
             let mut found: [Vec<DrawItem>; SHADOW_LISTS] = std::array::from_fn(|_| Vec::new());
             let mut sigs = LampSigs::default();
-            for (part, sig) in run_parts(self.encoding_pool.as_ref(), parts, |p| {
-                let mut out: [Vec<DrawItem>; SHADOW_LISTS] = std::array::from_fn(|_| Vec::new());
-                let mut sig = LampSigs::default();
-                let mut ranges = Vec::new();
-                let end = ((p + 1) * chunk).min(n);
-                let mut b = p * chunk;
-                while b < end {
-                    let next = (b + CULL_BLOCK).min(end);
-                    if lit(b / CULL_BLOCK) {
-                        casters(b..next, &mut out, &mut ranges, &mut sig);
+            if sun_only {
+                for part in run_parts(pool, parts, |p| {
+                    let mut out: [Vec<DrawItem>; 3] = std::array::from_fn(|_| Vec::new());
+                    let mut sig = LampSigs::default();
+                    let mut ranges = Vec::new();
+                    let end = ((p + 1) * chunk).min(n);
+                    let mut b = p * chunk;
+                    while b < end {
+                        let next = (b + CULL_BLOCK).min(end);
+                        if lit(b / CULL_BLOCK) {
+                            casters(b..next, &mut out, &mut ranges, &mut sig);
+                        }
+                        b = next;
                     }
-                    b = next;
+                    out
+                }) {
+                    for (a, b) in found[..3].iter_mut().zip(part) {
+                        a.extend(b);
+                    }
                 }
-                (out, sig)
-            }) {
-                for (a, b) in found.iter_mut().zip(part) {
-                    a.extend(b);
+            } else {
+                for (part, sig) in run_parts(pool, parts, |p| {
+                    let mut out: [Vec<DrawItem>; SHADOW_LISTS] =
+                        std::array::from_fn(|_| Vec::new());
+                    let mut sig = LampSigs::default();
+                    let mut ranges = Vec::new();
+                    let end = ((p + 1) * chunk).min(n);
+                    let mut b = p * chunk;
+                    while b < end {
+                        let next = (b + CULL_BLOCK).min(end);
+                        if lit(b / CULL_BLOCK) {
+                            casters(b..next, &mut out, &mut ranges, &mut sig);
+                        }
+                        b = next;
+                    }
+                    (out, sig)
+                }) {
+                    for (a, b) in found.iter_mut().zip(part) {
+                        a.extend(b);
+                    }
+                    sigs.merge(&sig);
                 }
-                sigs.merge(&sig);
             }
             if !lamp_shadows.is_empty() {
-                let mut tiles = self.shadows.lamp_tiles.get();
-                tiles.frame = sigs;
-                self.shadows.lamp_tiles.set(tiles);
+                out_sigs = Some(sigs);
             }
-            for cascade in 0..SHADOW_LISTS {
+            let max_list = if sun_only { 3 } else { SHADOW_LISTS };
+            for cascade in 0..max_list {
                 if cascade < 3 && !active[cascade] {
                     continue;
                 }
@@ -685,7 +738,7 @@ impl Renderer {
                 shadow_batches.iter().map(|b| b.len()).sum::<usize>()
             );
         }
-        shadow_batches
+        (shadow_batches, out_sigs)
     }
 }
 

@@ -1051,10 +1051,62 @@ impl Renderer {
         // and uploaded before any pass is encoded.
         clock.stage(self, "setup", "mirror.setup");
         let mut shadow_list: Vec<u32> = Vec::new();
-        let mut shadow_batches = self.plan_shadow_casters(scene, &f, &sh, &mut shadow_list);
-        clock.stage(self, "shadow items", "mirror.shadow items");
-        let visible = self.cull_view(scene, &f, &mut clock);
-        let mut plan = self.batch_draws(scene, &f, &visible, Vec::new());
+        let need_shadow_plan =
+            sh.draw_shadows || sh.precip.is_some() || !f.lamp_shadows.is_empty();
+        let (mut shadow_batches, visible, mut plan) =
+            if let (true, Some(pool)) = (need_shadow_plan, f.pool(self.encoding_pool.as_ref())) {
+                // Overlap shadow-caster planning with main-view culling + draw batching on the
+                // worker pool: both only read `scene`, `&f`, and `&sh`.
+                if let Some(cabin) = f.lamp_shadows.iter().find_map(|l| l.cabin.as_ref()) {
+                    self.shadows.cabin_motion.borrow_mut().update(scene, cabin);
+                }
+                let motion = self.shadows.cabin_motion.borrow();
+                let still: &[bool] = &motion.still;
+                let options = &self.options;
+                let shadow_out = std::sync::Mutex::new(None);
+                let (visible, plan) = pool.in_place_scope(|s| {
+                    let shadow_out_ref = &shadow_out;
+                    let f_ref = &f;
+                    let sh_ref = &sh;
+                    let scene_ref = &*scene;
+                    s.spawn(move |_| {
+                        let mut s_list = Vec::new();
+                        let (batches, sigs) = Self::plan_shadow_casters_sync(
+                            Some(pool),
+                            options,
+                            scene_ref,
+                            f_ref,
+                            sh_ref,
+                            still,
+                            &mut s_list,
+                        );
+                        *shadow_out_ref.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((batches, sigs, s_list));
+                    });
+                    let visible = self.cull_view(scene, &f, &mut clock);
+                    let plan = self.batch_draws(scene, &f, &visible, Vec::new());
+                    (visible, plan)
+                });
+                drop(motion);
+                let (batches, sigs, s_list) = shadow_out
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("shadow caster task");
+                if let Some(sigs) = sigs {
+                    let mut tiles = self.shadows.lamp_tiles.get();
+                    tiles.frame = sigs;
+                    self.shadows.lamp_tiles.set(tiles);
+                }
+                shadow_list = s_list;
+                (batches, visible, plan)
+            } else {
+                let shadow_batches =
+                    self.plan_shadow_casters(scene, &f, &sh, &mut shadow_list);
+                clock.stage(self, "shadow items", "mirror.shadow items");
+                let visible = self.cull_view(scene, &f, &mut clock);
+                let plan = self.batch_draws(scene, &f, &visible, Vec::new());
+                (shadow_batches, visible, plan)
+            };
         if plan.ground.active() {
             // (the frame's uniform was written with the flag off: the base is lit from the ground picture)
             let flag = 1.0f32;
