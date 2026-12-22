@@ -241,7 +241,7 @@ impl Renderer {
                     // uploaded merged - the meshes of one vehicle or person sit next to each
                     // other, and neighbouring vehicles are sent together with whatever lies
                     // between them when that is not much.
-                    const MERGE_GAP: u32 = 4096;
+                    const MERGE_GAP: u32 = 256;
                     scene.changed.sort_unstable_by_key(|&i| {
                         scene.instances.get(i).map(|x| x.base).unwrap_or(u32::MAX)
                     });
