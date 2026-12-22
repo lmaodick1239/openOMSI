@@ -72,13 +72,28 @@ fn has_dusty_tyre(v: &omsi_sim::VehicleInstance) -> bool {
 
 /// Other vehicles' surfaces are read from the world under their wheels: only the
 /// player's bus is told its `Axle_SurfaceID_` variables.
-fn has_dusty_tyre_under(world: &omsi_scene::World, v: &omsi_sim::VehicleInstance) -> bool {
-    has_dusty_tyre_at(v, |at| world.surface_under(at))
+fn has_dusty_tyre_under(
+    world: &omsi_scene::World,
+    v: &omsi_sim::VehicleInstance,
+    eye: Option<DVec3>,
+    tyres: &mut Vec<puddles::Tyre>,
+) -> bool {
+    if v.physics.speed.abs() < 0.5
+        || eye.is_some_and(|e| (v.position - e).length_squared() > 120.0 * 120.0)
+    {
+        return false;
+    }
+    tyres.clear();
+    puddles::vehicle_tyres(v, 0, tyres);
+    tyres
+        .iter()
+        .any(|t| world.surface_under(t.contact).is_some_and(dusty_surface))
 }
 
 /// Whether a tyre of `v` stands on a dusty surface (`surface_at` a contact point): the same
 /// contacts the spray is thrown from (`puddles::vehicle_tyres`), so a traffic car or a LAN
 /// copy without a rigid body is looked under at its axles, and trailers are too.
+#[cfg(test)]
 fn has_dusty_tyre_at(
     v: &omsi_sim::VehicleInstance,
     surface_at: impl Fn(DVec3) -> Option<u8>,
@@ -98,13 +113,13 @@ fn any_dusty_tyre_in<'a>(
     traffic: impl IntoIterator<Item = &'a omsi_sim::VehicleInstance>,
     remotes: impl IntoIterator<Item = &'a omsi_sim::VehicleInstance>,
     rain_quality: u8,
-    under: impl Fn(&omsi_sim::VehicleInstance) -> bool,
+    mut under: impl FnMut(&omsi_sim::VehicleInstance) -> bool,
 ) -> bool {
     player
         .filter(|_| rain_quality > 0)
         .is_some_and(has_dusty_tyre)
         || (rain_quality >= 2
-            && (traffic.into_iter().any(|v| under(v)) || remotes.into_iter().any(|v| under(v))))
+            && (traffic.into_iter().any(&mut under) || remotes.into_iter().any(&mut under)))
 }
 
 pub(crate) fn any_dusty_tyre(
@@ -113,7 +128,9 @@ pub(crate) fn any_dusty_tyre(
     traffic: Option<&traffic::Traffic>,
     remotes: &lan::LanGame,
     rain_quality: u8,
+    eye: Option<DVec3>,
 ) -> bool {
+    let mut tyres = Vec::new();
     any_dusty_tyre_in(
         player.map(|p| &p.vehicle),
         traffic
@@ -121,7 +138,7 @@ pub(crate) fn any_dusty_tyre(
             .flat_map(|t| t.cars.iter().map(|c| &c.vehicle)),
         remotes.remotes.values().map(|r| r.vehicle()),
         rain_quality,
-        |v| has_dusty_tyre_under(world, v),
+        |v| has_dusty_tyre_under(world, v, eye, &mut tyres),
     )
 }
 
@@ -185,7 +202,7 @@ fn tyre_spray(
         snowy,
         wetness,
         !spray.is_empty(),
-        || any_dusty_tyre(w, player, traffic, remotes, rain_quality),
+        || any_dusty_tyre(w, player, traffic, remotes, rain_quality, Some(eye)),
     );
     let Some(dust) = work.filter(|_| !omsi_cfg::flags::OMSI_NO_SPRAY.is_set()) else {
         return;

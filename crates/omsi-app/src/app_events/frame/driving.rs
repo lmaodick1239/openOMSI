@@ -31,7 +31,7 @@ impl App {
         let cursor_moved = key.map(|k| (k.0, k.1)) != self.menus.hover_key.map(|k| (k.0, k.1));
         if cursor_moved
             || (key != self.menus.hover_key && self.perf.total_frames % 6 == 0)
-            || self.perf.total_frames % 12 == 0
+            || self.perf.total_frames % 24 == 0
         {
             self.menus.hover_key = key;
             self.update_hover();

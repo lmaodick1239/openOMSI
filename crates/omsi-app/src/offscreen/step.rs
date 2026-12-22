@@ -1295,6 +1295,7 @@ impl Offscreen<'_> {
                     traffic.as_ref(),
                     remotes_off,
                     rain_quality,
+                    None,
                 )
             },
         );
