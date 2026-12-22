@@ -1098,8 +1098,12 @@ impl Renderer {
             || plan.ground.active()
             || f.rt_frame
             || f.enhanced
-            || probe_redraw
-            || f.lead_view;
+            || probe_redraw;
+        if !need_prepass && f.lead_view {
+            if let Some(g) = self.tone.glare_sight.as_mut() {
+                g.reset();
+            }
+        }
         let mut enc = Encoders {
             shadow: need_shadow.then(|| {
                 self.device
@@ -1185,9 +1189,8 @@ impl Renderer {
         let has_post = f.enhanced
             || f.temporal_frame
             || f.masked_frame
-            || f.lighting.wetness > 0.0
-            || (f.glass_on && scene.rainfall.rate > 0.001)
-            || self.options.render_scale < 0.999;
+            || f.scaled
+            || f.puddles_wanted;
         if big && has_post && !gl_backend() && !f.env.no_post_split {
             let rest = self
                 .device
