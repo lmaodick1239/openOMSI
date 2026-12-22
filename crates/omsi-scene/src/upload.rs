@@ -360,7 +360,6 @@ impl World {
                 && ot.dynamic_textures.is_empty()
                 && ot.model.text_textures.is_empty()
                 && ot.model.html_textures.is_empty()
-                && !t.auto_night
                 && t.variants.is_empty()
                 && !ot.paint
             {
@@ -803,7 +802,46 @@ impl World {
                     t.materials.push(mat);
                     mats.push(mat);
                 }
-                let id = gpu.add_mesh(renderer, scene, mesh);
+                let coalesced = if mesh.ranges.len() > 1 && !mats.is_empty() {
+                    let mut canonical: Vec<u32> = (0..mats.len() as u32).collect();
+                    let mut by_look: HashMap<u32, u32> = HashMap::new();
+                    let mut merged_any = false;
+                    let mi_lod = l.len();
+                    for (s, &mat_id) in mats.iter().enumerate() {
+                        if t.terrain_slots
+                            .iter()
+                            .any(|&(lvl, tmi, slot)| lvl == k + 1 && tmi == mi_lod && slot == s)
+                        {
+                            continue;
+                        }
+                        let Some(mat) = scene.materials.get(mat_id) else {
+                            continue;
+                        };
+                        let look = mat.look();
+                        if let Some(&first_slot) = by_look.get(&look) {
+                            canonical[s] = first_slot;
+                            merged_any = true;
+                        } else {
+                            by_look.insert(look, s as u32);
+                        }
+                    }
+                    if !merged_any {
+                        for (i, r) in mesh.ranges.iter().enumerate() {
+                            if mesh.ranges[..i].iter().any(|prev| prev.2 == r.2) {
+                                merged_any = true;
+                                break;
+                            }
+                        }
+                    }
+                    merged_any.then(|| {
+                        mesh.coalesce_by_slot_map(|s| {
+                            canonical.get(s as usize).copied().unwrap_or(s)
+                        })
+                    })
+                } else {
+                    None
+                };
+                let id = gpu.add_mesh(renderer, scene, coalesced.as_ref().unwrap_or(mesh));
                 scene.meshes[id].source = Some(ot.sco.path.display().to_string());
                 l.push((
                     id,

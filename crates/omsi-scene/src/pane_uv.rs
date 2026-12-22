@@ -33,13 +33,24 @@ pub(crate) fn gpu_mesh(vt: &omsi_sim::VehicleType, i: usize) -> Option<Cow<'_, M
             })
         })
         .collect();
-    if film.is_empty() {
-        return Some(data);
+    let out = if film.is_empty() {
+        data
+    } else {
+        match metric_film_uvs(&data, &film) {
+            Some(m) => Cow::Owned(m),
+            None => data,
+        }
+    };
+    if out.ranges.len() > 1
+        && out
+            .ranges
+            .iter()
+            .enumerate()
+            .any(|(idx, r)| out.ranges[..idx].iter().any(|p| p.2 == r.2))
+    {
+        return Some(Cow::Owned(out.coalesce_slots()));
     }
-    Some(match metric_film_uvs(&data, &film) {
-        Some(m) => Cow::Owned(m),
-        None => data,
-    })
+    Some(out)
 }
 
 /// A copy of `data` whose triangles of the `film` slots have their coordinates in metres on

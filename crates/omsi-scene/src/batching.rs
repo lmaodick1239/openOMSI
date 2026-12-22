@@ -19,11 +19,56 @@ fn spline_tex_can_blend(file: &str) -> bool {
         && !ext.eq_ignore_ascii_case("jpeg")
 }
 
-/// Short static spline segments with matching materials share a mesh within a 96 m cell.
+/// Fast check for whether a texture file can carry an alpha channel.
+/// `.bmp`/`.jpg`/`.jpeg` never carry alpha in OMSI splines; for `.png`, inspects only the
+/// 26-byte IHDR header (`color_type` 0 = Grayscale and 2 = RGB have no alpha channel unless
+/// a `tRNS` chunk follows).
+pub(super) fn file_can_blend(path: Option<&Path>, file: &str) -> bool {
+    if !spline_tex_can_blend(file) {
+        return false;
+    }
+    let Some(path) = path else {
+        return true;
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    if !ext.eq_ignore_ascii_case("png") {
+        return true;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut buf = [0u8; 128];
+    let n = std::io::Read::read(&mut f, &mut buf).unwrap_or(0);
+    if n < 26 || &buf[..8] != b"\x89PNG\r\n\x1a\n" || &buf[12..16] != b"IHDR" {
+        return true;
+    }
+    let color_type = buf[25];
+    if matches!(color_type, 0 | 2) {
+        // Grayscale or 24-bit RGB: opaque unless a tRNS transparency chunk is present.
+        !buf[26..n].windows(4).any(|w| w == b"tRNS")
+    } else {
+        true
+    }
+}
+
+/// Short static spline segments with matching materials share a mesh within a 128 m cell.
 /// Their coordinates, material order, terrain mapping and shadow flag stay intact; long segments retain
 /// their own culling bounds. The original meshes remain in the staging/collision data.
+#[cfg(test)]
 pub(super) fn batch_static_splines(
     splines: Vec<(Arc<MeshData>, Arc<SplineType>, bool, DVec3, SplineLayer)>,
+) -> Vec<(Arc<MeshData>, Arc<SplineType>, bool, DVec3, SplineLayer)> {
+    batch_static_splines_with(splines, |_, file| spline_tex_can_blend(file))
+}
+
+/// Like [`batch_static_splines`], using `tex_can_blend(ty, file)` to detect opaque `.png`
+/// textures authored with `[matl_alpha] 2` and splitting opaque ranges out of mixed splines.
+pub(super) fn batch_static_splines_with(
+    splines: Vec<(Arc<MeshData>, Arc<SplineType>, bool, DVec3, SplineLayer)>,
+    mut tex_can_blend: impl FnMut(&SplineType, &str) -> bool,
 ) -> Vec<(Arc<MeshData>, Arc<SplineType>, bool, DVec3, SplineLayer)> {
     if omsi_cfg::flags::OMSI_NO_SPLINE_BATCHING.is_set() {
         return splines;
@@ -39,23 +84,9 @@ pub(super) fn batch_static_splines(
     let mut signatures = HashMap::new();
     let mut type_materials = HashMap::new();
     let material_batching = !omsi_cfg::flags::OMSI_NO_MATERIAL_SPLINE_BATCHING.is_set();
+    let mut work: Vec<(Arc<MeshData>, Arc<SplineType>, bool, DVec3, SplineLayer)> =
+        Vec::with_capacity(splines.len());
     for (mesh, ty, casts, sort_origin, level) in splines {
-        let (lo, hi) = mesh.positions.iter().fold(
-            (
-                glam::Vec3::splat(f32::INFINITY),
-                glam::Vec3::splat(f32::NEG_INFINITY),
-            ),
-            |(lo, hi), &p| (lo.min(p), hi.max(p)),
-        );
-        let centre = (lo + hi) * 0.5;
-        // Blended segments retain their individual placement origins and draw order.
-        let blended = mesh.ranges.iter().any(|r| {
-            ty.def
-                .textures
-                .get(r.2 as usize)
-                .is_some_and(|t| t.alpha >= 2 && spline_tex_can_blend(&t.file))
-        });
-        let short = !blended && centre.is_finite() && (hi - lo).length() <= SPLINE_BATCH_CELL;
         // Coalesce duplicate material-slot ranges on splines so alternating `[profile]` blocks
         // (e.g. rail sleepers, pedestrian covers, brick slopes, sound barriers) emit one draw
         // per unique material slot instead of one per profile strip.
@@ -75,6 +106,86 @@ pub(super) fn batch_static_splines(
         } else {
             mesh
         };
+        let is_blend_slot = |slot: u32, tex_can_blend: &mut dyn FnMut(&SplineType, &str) -> bool| {
+            ty.def
+                .textures
+                .get(slot as usize)
+                .is_some_and(|t| t.alpha >= 2 && tex_can_blend(&ty, &t.file))
+        };
+        let mut any_blend = false;
+        let mut any_opaque = false;
+        for r in &mesh.ranges {
+            if is_blend_slot(r.2, &mut tex_can_blend) {
+                any_blend = true;
+            } else {
+                any_opaque = true;
+            }
+        }
+        // Mixed opaque + blended spline: split opaque ranges so they batch across the 128 m
+        // cell while blended ranges keep their individual placement origins and draw order.
+        // (`batch_draws` already renders opaque spline ranges before blended ones.)
+        if any_blend && any_opaque {
+            let mut opaque_indices = Vec::new();
+            let mut opaque_ranges = Vec::new();
+            let mut blend_indices = Vec::new();
+            let mut blend_ranges = Vec::new();
+            for &(first, count, slot) in &mesh.ranges {
+                let slice = &mesh.indices[first as usize..(first + count) as usize];
+                if is_blend_slot(slot, &mut tex_can_blend) {
+                    let start = blend_indices.len() as u32;
+                    blend_indices.extend_from_slice(slice);
+                    blend_ranges.push((start, count, slot));
+                } else {
+                    let start = opaque_indices.len() as u32;
+                    opaque_indices.extend_from_slice(slice);
+                    opaque_ranges.push((start, count, slot));
+                }
+            }
+            let make_sub = |indices: Vec<u32>, ranges: Vec<(u32, u32, u32)>| {
+                Arc::new(MeshData {
+                    positions: mesh.positions.clone(),
+                    normals: mesh.normals.clone(),
+                    uvs: mesh.uvs.clone(),
+                    indices,
+                    ranges,
+                    one_sided: mesh.one_sided,
+                })
+            };
+            work.push((
+                make_sub(opaque_indices, opaque_ranges),
+                ty.clone(),
+                casts,
+                sort_origin,
+                level,
+            ));
+            work.push((
+                make_sub(blend_indices, blend_ranges),
+                ty,
+                casts,
+                sort_origin,
+                level,
+            ));
+        } else {
+            work.push((mesh, ty, casts, sort_origin, level));
+        }
+    }
+    for (mesh, ty, casts, sort_origin, level) in work {
+        let (lo, hi) = mesh.positions.iter().fold(
+            (
+                glam::Vec3::splat(f32::INFINITY),
+                glam::Vec3::splat(f32::NEG_INFINITY),
+            ),
+            |(lo, hi), &p| (lo.min(p), hi.max(p)),
+        );
+        let centre = (lo + hi) * 0.5;
+        // Blended segments retain their individual placement origins and draw order.
+        let blended = mesh.ranges.iter().any(|r| {
+            ty.def
+                .textures
+                .get(r.2 as usize)
+                .is_some_and(|t| t.alpha >= 2 && tex_can_blend(&ty, &t.file))
+        });
+        let short = !blended && centre.is_finite() && (hi - lo).length() <= SPLINE_BATCH_CELL;
         let group = if short {
             let slots: Vec<_> = mesh.ranges.iter().map(|r| r.2).collect();
             // UV generation is already complete. Only the textures of the remaining
@@ -96,7 +207,7 @@ pub(super) fn batch_static_splines(
                                     .map(|&s| {
                                         let texture = &ty.def.textures[s as usize];
                                         let eff_alpha = if texture.alpha >= 2
-                                            && !spline_tex_can_blend(&texture.file)
+                                            && !tex_can_blend(&ty, &texture.file)
                                         {
                                             0
                                         } else {
