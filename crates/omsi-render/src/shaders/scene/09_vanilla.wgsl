@@ -168,178 +168,185 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     // (a blended slot that keeps Omsi.exe's alpha test, `MaterialExtra::alpha_cut`: a
     // livery's clear glass is cut away, its tinted glass blended)
     tex.a = select(tex.a, 0.0, mode > 2.5 && tex.a < ALPHA_REF);
-    // A fully transparent non-water, non-glass blended fragment contributes zero RGB under
-    // SrcAlpha/OneMinusSrcAlpha blending while preserving depth writes (no discard).
-    if (mode > 1.5 && material.ambient.w <= 1.5 && material.emissive.w <= 0.5
-        && (!RICH || !is_snow_pane()) && tex.a * material.color.a <= 0.0) {
+    let dirt_pane = GLASS && mode > 1.5 && material.emissive.w > 0.5 && material.flags.x < 0.5;
+    // A fully transparent blended fragment whose alpha cannot be raised later (not water,
+    // not wet/snowy glass, not dirty pane) contributes zero RGB under SrcAlpha blending
+    // while preserving depth writes (no discard).
+    if (!OPAQUE_SCENE && mode > 1.5 && material.ambient.w <= 1.5
+        && !(GLASS && RICH && WEATHER_GLASS && (material.emissive.w > 0.5 || is_snow_pane()))
+        && !(DIRT && dirt_pane && enh.dirt_n.x > 0.5)
+        && tex.a * material.color.a <= 0.0) {
         return vec4<f32>(0.0);
     }
     let unlit = material.params.y > 0.5;
     let geo_n = safe_normal(in.normal);
-    // a PBR set beside the diffuse texture and the material's PBR factors (docs/PBR.md): the
-    // normal map bends the normal every light below sees, the rest says how it reflects
-    let pbr = plain_pbr(in, duv, geo_n);
-    let n = pbr.n;
-    let ndl = max(dot(n, camera.sun_dir.xyz), 0.0);
-    // three lights like the original: direct sun (A), light from above (B), ambient (C)
-    let from_above = 0.5 + 0.5 * n.z;
-    // (the shadow map's offset by the mesh's own normal: bent by a normal map, the bumps
-    // shadowed themselves in a speckle)
-    var shadow = 1.0;
-    if (!unlit) {
-        shadow = sun_shadow(in.world, geo_n, mode > 0.5 && mode < 1.5);
-    }
-    // screen-space ambient occlusion darkens the indirect light (sky and ambient) in
-    // corners, under the bus, between the seats - not the sun, which the shadow map handles
-    var ao = 1.0;
-    // (not on a blended surface: the AO is the opaque depth's, and a translucent door
-    // showed the shade of what stood behind it)
-    if (!unlit && camera.clouds.w > 0.5 && mode < 1.5) {
-        ao = ao_at(in.clip.xy, in.world);
-    }
-    // (and the PBR set's own occlusion map, on the same indirect light)
-    ao = ao * pbr.ao;
-    var diffuse = camera.sun_color.rgb * camera.sun_dir.w * ndl * shadow + (camera.sky_color.rgb * from_above * (0.6 + 0.4 * shadow) + camera.ambient.xyz) * ao;
-    var albedo = tex.rgb;
-    if (RICH && pbr_set(1u)) {
-        // [matl_basecolor] or a glTF material's base colour factor: the colour the texture
-        // is multiplied with (the colour itself where there is none), as Enhanced has it -
-        // without it a model whose colour is the factor alone stood white in these pictures
-        albedo = albedo * material.base_color.rgb;
-    }
-    if (camera.flags.x > 0.5 && (material.extra.x > 0.5 || in.params2.w > 0.5)) {
-        // detail texturing (setting): procedural grain on the ground and the roads, fading out with distance
-        let dist0 = distance(in.world, camera.cam_pos.xyz);
-        let k = clamp(1.0 - (dist0 - 25.0) / 120.0, 0.0, 1.0);
-        let nz = detail_noise(world_pattern_xy(in.world), k);
-        albedo = albedo * (1.0 + (nz - 0.5) * 0.42 * k);
-    }
-    // the road dirt on a vehicle's outside (#1386, the `procedural_dirt` setting,
-    // enhanced/03_surface.wgsl `road_dirt_of`, the nearest `DIRT_CLASSIC` bodies): laid over
-    // the texture before the light, as in the enhanced picture; it takes the shine off what
-    // it covers unless it is wet, and a pane dirtied loses its view through it (not on a
-    // `[matl_nodirt]` slot: bit 32)
-    var dirt = vec4<f32>(0.0);
-    let dirt_pane = GLASS && mode > 1.5 && material.emissive.w > 0.5 && material.flags.x < 0.5;
-    dirt_wet = 0.0;
-    if (DIRT && enh.dirt_n.x > 0.5 && in.params2.w < -500.0 && material.extra.x < 0.5 && (u32(material.params2.w + 0.5) & 32u) == 0u) {
-        dirt = road_dirt_of(in.world, n, dirt_pane, DIRT_CLASSIC);
-        albedo = mix(albedo, dirt.rgb, dirt.a);
-    }
-    // (how much of the surface's own highlight and reflection is left)
-    let dirt_shine = 1.0 - dirt.a * (1.0 - 0.6 * dirt_wet);
-    // The PBR surface (a roughness or metalness map or factor): metal has no diffuse colour,
-    // its reflection takes the texture's; what the specular lobe reflects is not left for the
-    // diffuse part (`spec_ms`), so nothing sends out more light than falls on it.
-    let pbr_lit = RICH && pbr.lit > 0.5;
-    var f0 = vec3<f32>(0.04);
-    var v_eye = vec3<f32>(0.0, 0.0, 1.0);
-    var pbr_nv = 1.0;
-    var pbr_rough = pbr.rough;
-    if (pbr_lit) {
-        f0 = mix(vec3<f32>(0.04), albedo * material.color.rgb, pbr.metal);
-        v_eye = safe_normal(eye - in.world);
-        pbr_nv = clamp(dot(n, v_eye), 1e-4, 1.0);
-        pbr_rough = rough_aa(pbr.rough, n);
-        albedo = albedo * (1.0 - pbr.metal) * (vec3<f32>(1.0) - spec_ms(f0, pbr_rough, pbr_nv).rgb);
-    }
-    // ([nomaplighting]: params.y 0.25 - not lit by the map's lamps)
-    // (a light-mapped road or plate takes the map's lamps only in Vanilla+: as OMSI 2 shows
-    // it, the vanilla picture lights it from the tile light map alone)
-    let lm_only = light_map_mapped(material.params) && camera.sky_color.w > 0.5;
-    // (and a [tree]'s leaf cards, params.y 0.15: OMSI 2 leaves a tree dark even right under
-    // a street lamp, where the lamp's 40 m core lit the crown up yellow-green)
-    let tree_unlamped = camera.sky_color.w > 0.5 && material.params.y > 0.1 && material.params.y < 0.2;
-    let map_lamps = select(1.0, 0.0, (material.params.y > 0.2 && material.params.y < 0.3) || lm_only || tree_unlamped);
-    var lamp_light = vec3<f32>(0.0);
-    if (!unlit) {
-        lamp_light = point_lights(in.world, n, map_lamps);
-    }
-    // The headlight is lit at the vertices: see `classic_spot`.
-    var light = diffuse + lamp_light + in.spot_diffuse + in.spot_ambient;
-    // D3D lights the material's diffuse colour with the sun, the light from above and the
-    // lamps, and its ambient colour with the ambient light (C) and the headlight's ambient
-    // light. Omsi.exe makes every o3d slot's ambient white (0x7c62f8), so a white sign
-    // texture on a green material shows white in the shade, not green.
-    let ambient_light = camera.ambient.xyz * ao + in.spot_ambient;
-    let mat_light = material.color.rgb * (light - ambient_light) + material.ambient.rgb * ambient_light;
-    let light_mapped = material.params2.x > 0.5 && material.extra.x < 0.5;
-    // The low-range Vanilla+ target has no exposure/tonemapping. Saturate the
-    // diffuse light before modulating the texture, as the classic path does:
-    // overlapping lamps must not clip a coloured texture into a white patch.
-    // The light is OMSI's - the envir.cfg's sun, sky and ambient and its lamps - and those
-    // numbers are what Direct3D multiplies into the gamma-encoded texture: it is laid on the
-    // encoded texture here too, as in the classic picture below. Multiplied in linear light,
-    // a light L showed as L^(1/2.2): the night's 0.06 as 0.28, every night, dusk and shade
-    // in Vanilla+ several times as bright as in OMSI 2 (#300, #1612).
-    var lit = albedo * srgb_decode(clamp(mat_light, vec3<f32>(0.0), vec3<f32>(1.0)));
-    // The vanilla picture: Omsi.exe's texture stages multiply the gamma-encoded texture by
-    // the vertex light (clamped at 1); here the texture is sampled linear and the target
-    // encodes again, so multiplied here a light L showed as L^(1/2.2) - a night at 0.06
-    // looked like 0.28, a late dusk (#300). So the product is made on the encoded texture
-    // and decoded again, with the light map laid on encoded as well. (Through the sRGB curve
-    // itself: taken as a power of 2.2, t v^2.2, the curve's linear foot below 0.0031 put a
-    // night wall at a quarter of OMSI 2's - a texture of 0.66 under a light of 0.05 came out
-    // at 2 of 255 instead of 8.)
     let classic = camera.sky_color.w > 0.5;
+    let light_mapped = material.params2.x > 0.5 && material.extra.x < 0.5;
     // (the terrain's night map is its tile light map: light, not a glow - see below)
     let terrain_map = material.params.y < 0.5
         && material.extra.x > 0.5
         && material.extra.w > 0.5
         && material.extra.w < 1.5;
-    let terrain_night = classic && terrain_map;
-    if (classic && material.params.y < 0.5) {
-        var v = clamp(material.emissive.rgb + mat_light + material.color.rgb * interior_lamps(in.world, n, in.params2.z), vec3<f32>(0.0), vec3<f32>(1.0));
-        if (light_mapped) {
+    var n = geo_n;
+    var ndl = 0.0;
+    var shadow = 1.0;
+    var ao = 1.0;
+    var diffuse = vec3<f32>(1.0);
+    var albedo = tex.rgb;
+    var dirt = vec4<f32>(0.0);
+    var dirt_shine = 1.0;
+    dirt_wet = 0.0;
+    var pbr_lit = false;
+    var f0 = vec3<f32>(0.04);
+    var v_eye = vec3<f32>(0.0, 0.0, 1.0);
+    var pbr_nv = 1.0;
+    var pbr_rough = 0.8;
+    var map_lamps = 1.0;
+    var lamp_light = vec3<f32>(0.0);
+    var light = vec3<f32>(0.0);
+    var lit = tex.rgb * material.color.rgb;
+    if (!unlit) {
+        // a PBR set beside the diffuse texture and the material's PBR factors (docs/PBR.md): the
+        // normal map bends the normal every light below sees, the rest says how it reflects
+        let pbr = plain_pbr(in, duv, geo_n);
+        n = pbr.n;
+        ndl = max(dot(n, camera.sun_dir.xyz), 0.0);
+        // three lights like the original: direct sun (A), light from above (B), ambient (C)
+        let from_above = 0.5 + 0.5 * n.z;
+        // (the shadow map's offset by the mesh's own normal: bent by a normal map, the bumps
+        // shadowed themselves in a speckle)
+        shadow = sun_shadow(in.world, geo_n, mode > 0.5 && mode < 1.5);
+        // screen-space ambient occlusion darkens the indirect light (sky and ambient) in
+        // corners, under the bus, between the seats - not the sun, which the shadow map handles
+        // (not on a blended surface: the AO is the opaque depth's, and a translucent door
+        // showed the shade of what stood behind it)
+        if (camera.clouds.w > 0.5 && mode < 1.5) {
+            ao = ao_at(in.clip.xy, in.world);
+        }
+        // (and the PBR set's own occlusion map, on the same indirect light)
+        ao = ao * pbr.ao;
+        diffuse = camera.sun_color.rgb * camera.sun_dir.w * ndl * shadow + (camera.sky_color.rgb * from_above * (0.6 + 0.4 * shadow) + camera.ambient.xyz) * ao;
+        if (RICH && pbr_set(1u)) {
+            // [matl_basecolor] or a glTF material's base colour factor: the colour the texture
+            // is multiplied with (the colour itself where there is none), as Enhanced has it -
+            // without it a model whose colour is the factor alone stood white in these pictures
+            albedo = albedo * material.base_color.rgb;
+        }
+        if (camera.flags.x > 0.5 && (material.extra.x > 0.5 || in.params2.w > 0.5)) {
+            // detail texturing (setting): procedural grain on the ground and the roads, fading out with distance
+            let dist0 = distance(in.world, camera.cam_pos.xyz);
+            let k = clamp(1.0 - (dist0 - 25.0) / 120.0, 0.0, 1.0);
+            let nz = detail_noise(world_pattern_xy(in.world), k);
+            albedo = albedo * (1.0 + (nz - 0.5) * 0.42 * k);
+        }
+        // the road dirt on a vehicle's outside (#1386, the `procedural_dirt` setting,
+        // enhanced/03_surface.wgsl `road_dirt_of`, the nearest `DIRT_CLASSIC` bodies): laid over
+        // the texture before the light, as in the enhanced picture; it takes the shine off what
+        // it covers unless it is wet, and a pane dirtied loses its view through it (not on a
+        // `[matl_nodirt]` slot: bit 32)
+        if (DIRT && enh.dirt_n.x > 0.5 && in.params2.w < -500.0 && material.extra.x < 0.5 && (u32(material.params2.w + 0.5) & 32u) == 0u) {
+            dirt = road_dirt_of(in.world, n, dirt_pane, DIRT_CLASSIC);
+            albedo = mix(albedo, dirt.rgb, dirt.a);
+        }
+        // (how much of the surface's own highlight and reflection is left)
+        dirt_shine = 1.0 - dirt.a * (1.0 - 0.6 * dirt_wet);
+        // The PBR surface (a roughness or metalness map or factor): metal has no diffuse colour,
+        // its reflection takes the texture's; what the specular lobe reflects is not left for the
+        // diffuse part (`spec_ms`), so nothing sends out more light than falls on it.
+        pbr_lit = RICH && pbr.lit > 0.5;
+        pbr_rough = pbr.rough;
+        if (pbr_lit) {
+            f0 = mix(vec3<f32>(0.04), albedo * material.color.rgb, pbr.metal);
+            v_eye = safe_normal(eye - in.world);
+            pbr_nv = clamp(dot(n, v_eye), 1e-4, 1.0);
+            pbr_rough = rough_aa(pbr.rough, n);
+            albedo = albedo * (1.0 - pbr.metal) * (vec3<f32>(1.0) - spec_ms(f0, pbr_rough, pbr_nv).rgb);
+        }
+        // ([nomaplighting]: params.y 0.25 - not lit by the map's lamps)
+        // (a light-mapped road or plate takes the map's lamps only in Vanilla+: as OMSI 2 shows
+        // it, the vanilla picture lights it from the tile light map alone)
+        let lm_only = light_map_mapped(material.params) && classic;
+        // (and a [tree]'s leaf cards, params.y 0.15: OMSI 2 leaves a tree dark even right under
+        // a street lamp, where the lamp's 40 m core lit the crown up yellow-green)
+        let tree_unlamped = classic && material.params.y > 0.1 && material.params.y < 0.2;
+        map_lamps = select(1.0, 0.0, (material.params.y > 0.2 && material.params.y < 0.3) || lm_only || tree_unlamped);
+        lamp_light = point_lights(in.world, n, map_lamps);
+        // The headlight is lit at the vertices: see `classic_spot`.
+        light = diffuse + lamp_light + in.spot_diffuse + in.spot_ambient;
+        // D3D lights the material's diffuse colour with the sun, the light from above and the
+        // lamps, and its ambient colour with the ambient light (C) and the headlight's ambient
+        // light. Omsi.exe makes every o3d slot's ambient white (0x7c62f8), so a white sign
+        // texture on a green material shows white in the shade, not green.
+        let ambient_light = camera.ambient.xyz * ao + in.spot_ambient;
+        let mat_light = material.color.rgb * (light - ambient_light) + material.ambient.rgb * ambient_light;
+        // The low-range Vanilla+ target has no exposure/tonemapping. Saturate the
+        // diffuse light before modulating the texture, as the classic path does:
+        // overlapping lamps must not clip a coloured texture into a white patch.
+        // The light is OMSI's - the envir.cfg's sun, sky and ambient and its lamps - and those
+        // numbers are what Direct3D multiplies into the gamma-encoded texture: it is laid on the
+        // encoded texture here too, as in the classic picture below. Multiplied in linear light,
+        // a light L showed as L^(1/2.2): the night's 0.06 as 0.28, every night, dusk and shade
+        // in Vanilla+ several times as bright as in OMSI 2 (#300, #1612).
+        lit = albedo * srgb_decode(clamp(mat_light, vec3<f32>(0.0), vec3<f32>(1.0)));
+        // The vanilla picture: Omsi.exe's texture stages multiply the gamma-encoded texture by
+        // the vertex light (clamped at 1); here the texture is sampled linear and the target
+        // encodes again, so multiplied here a light L showed as L^(1/2.2) - a night at 0.06
+        // looked like 0.28, a late dusk (#300). So the product is made on the encoded texture
+        // and decoded again, with the light map laid on encoded as well. (Through the sRGB curve
+        // itself: taken as a power of 2.2, t v^2.2, the curve's linear foot below 0.0031 put a
+        // night wall at a quarter of OMSI 2's - a texture of 0.66 under a light of 0.05 came out
+        // at 2 of 255 instead of 8.)
+        let terrain_night = classic && terrain_map;
+        if (classic) {
+            var v = clamp(material.emissive.rgb + mat_light + material.color.rgb * interior_lamps(in.world, n, in.params2.z), vec3<f32>(0.0), vec3<f32>(1.0));
+            if (light_mapped) {
+                let lm = srgb_encode(textureSampleBias(t_light, s_diffuse, buv, camera.lod.x).rgb) * clamp(in.params2.x, 0.0, 1.0);
+                v = v + lm * (vec3<f32>(1.0) - v);
+            }
+            if (terrain_night) {
+                // the terrain's tile light map lights the ground as the lamps' own light: added
+                // to the vertex light before the texture is multiplied in. Laid over the lit
+                // ground instead, as a night map glows, its faint fringe (0.01, linear) put
+                // one beige veil over cobbles and grass alike, a whole car park the colour of
+                // sand where OMSI 2 shows it dark grey.
+                let nm = srgb_encode(night_sample.rgb);
+                v = min(v + nm * camera.sun_color.w * clamp(in.params2.y, 0.0, 1.0), vec3<f32>(1.0));
+            }
+            if (lm_only) {
+                // a road, a plate or a [LightMapMapping] object: the same tile light map, the
+                // same way as the ground beside it (Omsi.exe lights both from it alone - its
+                // `[maplight]`s only bake the map, 0x7903e0). Added after the texture in linear
+                // light instead, the pools that lay bright on the verges hardly showed on the
+                // asphalt between them: the street lamps lit everything but the road (#847).
+                let lm = srgb_encode(light_map_at(in.world));
+                v = min(v + lm * camera.sun_color.w, vec3<f32>(1.0));
+            }
+            lit = srgb_decode(srgb_encode(albedo) * v);
+        } else if (light_mapped) {
+            // [matl_lightmap], as Omsi.exe's texture stages have it (0x7fe4d3..0x7fe604): the
+            // light map is laid onto the vertex light with D3DTOP_ADDSMOOTH (light + map x (1 -
+            // light)) before the texture is multiplied in - a lit saloon glows at night and
+            // hardly shows in daylight. The vertex light is D3D's: the material's emissive and
+            // its colour times every light - the saloon lamps (`[interiorlight]`, D3D lights
+            // too, 0x5fa8f0) among them - clamped at 1. (Added once more after the map, the
+            // saloon lamps lit a cabin twice over, flat white where the map was full; and the
+            // material's colour took the map down with it.)
             let lm = srgb_encode(textureSampleBias(t_light, s_diffuse, buv, camera.lod.x).rgb) * clamp(in.params2.x, 0.0, 1.0);
-            v = v + lm * (vec3<f32>(1.0) - v);
+            let v = clamp(material.emissive.rgb + mat_light + material.color.rgb * interior_lamps(in.world, n, in.params2.z), vec3<f32>(0.0), vec3<f32>(1.0));
+            lit = srgb_decode(srgb_encode(albedo) * (v + lm * (vec3<f32>(1.0) - v)));
         }
-        if (terrain_night) {
-            // the terrain's tile light map lights the ground as the lamps' own light: added
-            // to the vertex light before the texture is multiplied in. Laid over the lit
-            // ground instead, as a night map glows, its faint fringe (0.01, linear) put
-            // one beige veil over cobbles and grass alike, a whole car park the colour of
-            // sand where OMSI 2 shows it dark grey.
-            let nm = srgb_encode(night_sample.rgb);
-            v = min(v + nm * camera.sun_color.w * clamp(in.params2.y, 0.0, 1.0), vec3<f32>(1.0));
+        // the D3D material's own highlight (specular colour and power of the o3d file or a
+        // [matl_allcolor]), lit at the vertices (see `vertex_specular`) and added after the
+        // texture as D3D's specular is; the sun's not in its shadow
+        // (a PBR surface has its own highlights, below, in place of the vertex specular)
+        let specular = select(in.spec_sun * shadow + in.spec_sky, vec3<f32>(0.0), pbr_lit) * dirt_shine;
+        if (classic) {
+            // D3D adds its vertex specular after the encoded texture stages. Adding
+            // it in linear light encoded it again at the target and washed out dusk.
+            lit = srgb_decode(min(srgb_encode(lit) + specular, vec3<f32>(1.0)));
+        } else {
+            lit = lit + specular;
         }
-        if (lm_only) {
-            // a road, a plate or a [LightMapMapping] object: the same tile light map, the
-            // same way as the ground beside it (Omsi.exe lights both from it alone - its
-            // `[maplight]`s only bake the map, 0x7903e0). Added after the texture in linear
-            // light instead, the pools that lay bright on the verges hardly showed on the
-            // asphalt between them: the street lamps lit everything but the road (#847).
-            let lm = srgb_encode(light_map_at(in.world));
-            v = min(v + lm * camera.sun_color.w, vec3<f32>(1.0));
-        }
-        lit = srgb_decode(srgb_encode(albedo) * v);
-    } else if (light_mapped) {
-        // [matl_lightmap], as Omsi.exe's texture stages have it (0x7fe4d3..0x7fe604): the
-        // light map is laid onto the vertex light with D3DTOP_ADDSMOOTH (light + map x (1 -
-        // light)) before the texture is multiplied in - a lit saloon glows at night and
-        // hardly shows in daylight. The vertex light is D3D's: the material's emissive and
-        // its colour times every light - the saloon lamps (`[interiorlight]`, D3D lights
-        // too, 0x5fa8f0) among them - clamped at 1. (Added once more after the map, the
-        // saloon lamps lit a cabin twice over, flat white where the map was full; and the
-        // material's colour took the map down with it.)
-        let lm = srgb_encode(textureSampleBias(t_light, s_diffuse, buv, camera.lod.x).rgb) * clamp(in.params2.x, 0.0, 1.0);
-        let v = clamp(material.emissive.rgb + mat_light + material.color.rgb * interior_lamps(in.world, n, in.params2.z), vec3<f32>(0.0), vec3<f32>(1.0));
-        lit = srgb_decode(srgb_encode(albedo) * (v + lm * (vec3<f32>(1.0) - v)));
-    }
-    // the D3D material's own highlight (specular colour and power of the o3d file or a
-    // [matl_allcolor]), lit at the vertices (see `vertex_specular`) and added after the
-    // texture as D3D's specular is; the sun's not in its shadow
-    // (a PBR surface has its own highlights, below, in place of the vertex specular)
-    let specular = select(in.spec_sun * shadow + in.spec_sky, vec3<f32>(0.0), pbr_lit) * dirt_shine;
-    if (classic) {
-        // D3D adds its vertex specular after the encoded texture stages. Adding
-        // it in linear light encoded it again at the target and washed out dusk.
-        lit = srgb_decode(min(srgb_encode(lit) + specular, vec3<f32>(1.0)));
-    } else {
-        lit = lit + specular;
-    }
-    if (material.params.y > 0.5) {
-        lit = tex.rgb * material.color.rgb;
     }
     if ((!light_mapped && !classic) || material.params.y > 0.5) {
         lit = lit + tex.rgb * material.emissive.rgb;
@@ -380,7 +387,6 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     }
     if (material.params2.y > 0.0 && !pbr_lit) {
         // [matl_envmap]: sphere map reflection, masked by the diffuse alpha like the original
-        let vdir = normalize(in.world - eye);
         var env_uv = in.env_uv;
         if (material.bump.y > 0.5) {
             env_uv = env_uv + bump_offset(duv);
@@ -389,9 +395,10 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         // for a texture in a shader)
         let env = textureSample(t_env, s_ao, env_uv);
         let diffuse_a = diffuse_alpha;
-        if (material.params.x < 1.5) {
+        if (mode < 1.5 && camera.shadow.w > 0.0) {
             // rain: a painted body goes darker and glossier when it is wet, so the bus
             // stands out against a grey street instead of fading into it
+            let vdir = normalize(in.world - eye);
             let env_night = select(1.0 - 0.85 * clamp(camera.sun_color.w, 0.0, 1.0), 1.0, camera.sky_color.w > 0.5);
             let env_light = clamp(camera.sun_color.r * camera.sun_dir.w + camera.sky_color.r + camera.ambient.r, 0.05, 1.0) * env_night;
             let wet = camera.shadow.w * weather_outside_n(in.world, n, false, in.params2.w);
@@ -440,7 +447,10 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         // more by that light, as a photograph lit by the night, the reflection went twice
         // and the paint and the windows lost their shine at dusk and by night, which they
         // keep in OMSI (#2284).
-        lit = srgb_decode(mix(srgb_encode(lit), srgb_encode(env.rgb), kk * camera.cam_pos.w * dirt_shine));
+        let k_env = kk * camera.cam_pos.w * dirt_shine;
+        if (any(k_env > vec3<f32>(0.0))) {
+            lit = srgb_decode(mix(srgb_encode(lit), srgb_encode(env.rgb), k_env));
+        }
     }
     if (dirt.a > 0.0 && dirt_wet > 0.0 && !dirt_pane) {
         // wet dirt: a faint sheen of the sky at grazing angles, as on the wet paint

@@ -609,6 +609,61 @@ pub(crate) fn gpu_light(l: &PointLight, p: Vec3) -> GpuPointLight {
     }
 }
 
+fn hash_point_light(h: &mut u64, l: &PointLight) {
+    let mut mix = |v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(l.position.x.to_bits());
+    mix(l.position.y.to_bits());
+    mix(l.position.z.to_bits());
+    mix(((l.radius.to_bits() as u64) << 32) | l.intensity.to_bits() as u64);
+    mix(((l.color[0].to_bits() as u64) << 32) | l.color[1].to_bits() as u64);
+    mix(((l.color[2].to_bits() as u64) << 32) | l.core.to_bits() as u64);
+    mix(((l.direction.x.to_bits() as u64) << 32) | l.direction.y.to_bits() as u64);
+    mix(((l.direction.z.to_bits() as u64) << 32) | l.beam.to_bits() as u64);
+    mix(((l.cone[0].to_bits() as u64) << 32) | l.cone[1].to_bits() as u64);
+    mix((l.housed as u64) | ((l.flash as u64) << 1) | ((l.mode as u64) << 2));
+    if let Some(d) = l.d3d_spot {
+        mix(d.source.x.to_bits());
+        mix(d.source.y.to_bits());
+        mix(d.source.z.to_bits());
+        mix(((d.range.to_bits() as u64) << 1) | d.player as u64);
+    }
+}
+
+fn lights_cache_hash(
+    ro: DVec3,
+    origin: [f32; 2],
+    enhanced: bool,
+    lights: &[PointLight],
+    interior: &[PointLight],
+) -> Option<u64> {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(ro.x.to_bits());
+    mix(ro.y.to_bits());
+    mix(ro.z.to_bits());
+    mix(((origin[0].to_bits() as u64) << 32) | origin[1].to_bits() as u64);
+    mix((enhanced as u64) ^ ((lights.len() as u64) << 16) ^ ((interior.len() as u64) << 40));
+    for l in interior {
+        if l.cookie.is_some() {
+            return None;
+        }
+        hash_point_light(&mut h, l);
+    }
+    for l in lights {
+        if l.cookie.is_some() {
+            return None;
+        }
+        hash_point_light(&mut h, l);
+    }
+    Some(h)
+}
+
 impl Renderer {
     /// Upload this frame's point lights into the light grid around the camera. Returns the
     /// grid origin (render-origin relative). `enhanced`: the frame is drawn by the enhanced
@@ -639,6 +694,19 @@ impl Renderer {
             ((cam_rel.x - half) / LIGHT_CELL).floor() * LIGHT_CELL,
             ((cam_rel.y - half) / LIGHT_CELL).floor() * LIGHT_CELL,
         ];
+        // Mirrors and the main view in the same frame share `scene.lights`, `interior_lights`,
+        // and usually the same 16 m snapped grid origin; skip rebuilding and diffing the grid
+        // when nothing changed and no lamp shadow maps or cookie lights need per-frame work.
+        let cache_hash = if !lamp_shadows {
+            lights_cache_hash(ro, origin, enhanced, &scene.lights, &scene.interior_lights)
+        } else {
+            None
+        };
+        if let (Some(h), Some((prev_h, prev_u))) = (cache_hash, scene.last_lights_key) {
+            if h == prev_h && scene.light_buf.is_some() && scene.grid_buf.is_some() {
+                return (prev_u, Vec::new());
+            }
+        }
         let mut gpu_lights: Vec<GpuPointLight> =
             Vec::with_capacity(scene.interior_lights.len() + scene.lights.len().max(1));
         // the vehicles' interior lamps first, at the indices their meshes name (they are in
@@ -685,7 +753,9 @@ impl Renderer {
             scene.grid_rank = rank;
             self.lights.cookies.append(&mut gpu_lights);
             self.send_lights(scene, gpu_lights, grid);
-            return ([origin[0], origin[1], 0.0, side as f32], Vec::new());
+            let u = [origin[0], origin[1], 0.0, side as f32];
+            scene.last_lights_key = cache_hash.map(|h| (h, u));
+            return (u, Vec::new());
         }
         let mut strength = std::mem::take(&mut scene.grid_strength);
         strength.resize(cells * LIGHT_CELL_CAP, 0.0);
@@ -879,7 +949,9 @@ impl Renderer {
             LIGHT_CELL
         };
         self.send_lights(scene, gpu_lights, grid);
-        ([origin[0], origin[1], cell_size, side as f32], tiles)
+        let u = [origin[0], origin[1], cell_size, side as f32];
+        scene.last_lights_key = cache_hash.map(|h| (h, u));
+        (u, tiles)
     }
 
     /// Send the frame's lights and their grid to the GPU: only what differs from what the

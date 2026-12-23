@@ -352,6 +352,8 @@ pub struct Scene {
     /// Per-cell weakest slot, priority count and replacement mark, reused between views.
     pub(crate) grid_rank: Vec<[u8; 3]>,
     pub(crate) grid_marks: Vec<bool>,
+    /// Cached `(hash, grid_uniform)` from the last `prepare_lights` (reused between mirrors and main view).
+    pub(crate) last_lights_key: Option<(u64, [f32; 4])>,
     /// The smoke's sprites, their order and the sorted list of the last `prepare_smoke`,
     /// kept for the next: every car's exhaust is thousands of sprites, and lists made anew
     /// each time grew by copying and went back to the system (see `grid_scratch`).
