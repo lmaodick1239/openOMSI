@@ -447,6 +447,9 @@ fn road_dirt_of(world: vec3<f32>, n: vec3<f32>, pane: bool, most: i32) -> vec4<f
         // (how much of what lies here is dust, 0 all road grime .. 1 all dust)
         let dusty = w_dust / max(w_spray + w_film + w_dust, 1e-3);
         let slush = clamp(kind.x, 0.0, 1.0);
+        if (c <= 0.001 && slush * arch_k * am.x <= 0.001) {
+            continue;
+        }
         let mud = clamp(kind.y, 0.0, 1.0);
         let wet = clamp(am.w, 0.0, 1.0);
         let dry = 1.0 - wet;

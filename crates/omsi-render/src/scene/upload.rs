@@ -589,12 +589,18 @@ impl Renderer {
             }));
             start
         };
+        let window_bundles =
+            !f.env.no_bundles && f.with_overlays && f.projection.is_none() && !f.second_eye;
         let main = if include_main {
             push(scratch, &plan.main_batches)
         } else {
             0
         };
-        let cab = push(scratch, &plan.cab_batches);
+        let cab = if window_bundles {
+            0
+        } else {
+            push(scratch, &plan.cab_batches)
+        };
         let prepass_slice = if self.shares_prepass_depth(f, plan) {
             plan.prefill_batches()
         } else {
@@ -609,20 +615,10 @@ impl Renderer {
         } else {
             plan.prefill_batches()
         };
-        let prefill = (msaa_prepass && !prefill_slice.is_empty())
+        let prefill = (msaa_prepass
+            && (presurface_prefill || !window_bundles)
+            && !prefill_slice.is_empty())
             .then(|| push(scratch, prefill_slice));
-        let (pane_depth, masked) = if msaa_prepass && !presurface_prefill {
-            if let Some((panes, cut)) = plan.masked.as_ref() {
-                (
-                    (!panes.is_empty()).then(|| push(scratch, panes)),
-                    (!cut.is_empty()).then(|| push(scratch, cut)),
-                )
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
         let mut shadow = [0u32; crate::SHADOW_LISTS];
         for (k, sb) in shadow_batches.iter().enumerate() {
             shadow[k] = push(scratch, sb);
@@ -652,8 +648,6 @@ impl Renderer {
             cab,
             prepass,
             prefill,
-            pane_depth,
-            masked,
             shadow,
         })
     }

@@ -385,9 +385,10 @@ impl Renderer {
         let (exclude_texture, prepass_on) = (f.exclude_texture, f.prepass_on);
         // Match the camera uniform's Vanilla flag, including fallback rendering.
         let classic = f.lighting.classic && !f.enhanced;
-        // (the rain's drops on the bodies ride in the same pipelines as the dirt)
-        let dirt_on =
-            self.vehicle_dirt.list.borrow().iter().any(|v| v.any()) || f.lighting.wetness > 0.0;
+        // (the rain's drops on the bodies ride in the same pipelines as the dirt in Enhanced;
+        // Vanilla/Vanilla+ shaders have no body rain drops, so clean vehicles use the lean !DIRT pipe)
+        let dirt_on = self.vehicle_dirt.list.borrow().iter().any(|v| v.any())
+            || (f.enhanced && f.lighting.wetness > 0.0);
         let dry = f.enhanced && panes_dry(f.lighting.wetness, f.lighting.condensation);
         let mut items: Vec<DrawItem> = Vec::new();
         let has_presurface = visible
@@ -1036,6 +1037,147 @@ impl Renderer {
         } else {
             Vec::new()
         }
+    }
+
+    /// Record and cache a list of batches for the window's main pass (cab or MSAA depth prefill)
+    /// into render bundles so `encoder.finish()` avoids re-validating hundreds of unchanged draws.
+    fn record_cached_window_bundles<'p>(
+        &self,
+        slot: &std::cell::RefCell<Option<MainBundles>>,
+        scene: &'p Scene,
+        f: &FrameCtx,
+        batches: &[Batch],
+        mode: (bool, bool, wgpu::TextureFormat, u32, bool),
+        pipeline: impl Fn(u8) -> &'p wgpu::RenderPipeline + Sync,
+    ) -> Vec<wgpu::RenderBundle> {
+        if f.env.no_bundles
+            || !f.with_overlays
+            || f.projection.is_some()
+            || f.second_eye
+            || batches.is_empty()
+        {
+            return Vec::new();
+        }
+        let camera = scene.camera_bind_group.as_ref().expect("camera bind group");
+        let chunks = bundle_chunks(self.encoding_pool.as_ref(), batches);
+        let mut reuse: Vec<Option<wgpu::RenderBundle>> = vec![None; chunks.len()];
+        let mut repeated = vec![false; chunks.len()];
+        {
+            let prev = slot.borrow();
+            if let Some(c) = prev.as_ref() {
+                if c.mode == mode && c.camera == *camera {
+                    for (k, chunk) in chunks.iter().enumerate() {
+                        if let Some((_, r, bundle)) =
+                            c.parts.get(k).filter(|(b, ..)| *b == **chunk)
+                        {
+                            repeated[k] = true;
+                            if r.as_ref().is_some_and(|r| same_resources(scene, chunk, r)) {
+                                reuse[k] = Some(bundle.clone());
+                            }
+                        }
+                    }
+                    if reuse.iter().all(Option::is_some) && c.parts.len() == chunks.len() {
+                        return reuse.into_iter().flatten().collect();
+                    }
+                }
+            }
+        }
+        let bundles = record_bundles_with(
+            &self.device,
+            self.encoding_pool.as_ref(),
+            scene,
+            &chunks,
+            &reuse,
+            camera,
+            mode.2,
+            mode.3,
+            mode.4,
+            pipeline,
+        );
+        let whole = bundles.iter().all(Option::is_some);
+        *slot.borrow_mut() = whole.then(|| MainBundles {
+            mode,
+            camera: camera.clone(),
+            parts: chunks
+                .iter()
+                .zip(&bundles)
+                .zip(&repeated)
+                .map(|((chunk, b), &again)| {
+                    (
+                        chunk.to_vec(),
+                        again.then(|| batch_resources(scene, chunk)),
+                        b.clone().expect("whole"),
+                    )
+                })
+                .collect(),
+        });
+        bundles.into_iter().flatten().collect()
+    }
+
+    pub(crate) fn record_cab_bundles(
+        &self,
+        scene: &Scene,
+        f: &FrameCtx,
+        plan: &DrawPlan,
+    ) -> Vec<wgpu::RenderBundle> {
+        let pp = self.main_pass(f.enhanced, f.reflection_frame, f.eye_color);
+        let format = if f.masked_frame {
+            HDR_FORMAT
+        } else {
+            self.format
+        };
+        let mode = (
+            f.enhanced,
+            f.reflection_frame,
+            format,
+            self.options.msaa,
+            rt_gbuf() && !f.eye_color,
+        );
+        self.record_cached_window_bundles(
+            &self.history.cab_bundles,
+            scene,
+            f,
+            &plan.cab_batches,
+            mode,
+            |pipe| main_pipeline(pp, pipe),
+        )
+    }
+
+    pub(crate) fn record_prefill_bundles(
+        &self,
+        scene: &Scene,
+        f: &FrameCtx,
+        plan: &DrawPlan,
+    ) -> Vec<wgpu::RenderBundle> {
+        if !plan.msaa_prepass(self, f)
+            || plan.presurface_prefill(self, f)
+            || self.shares_prepass_depth(f, plan)
+        {
+            return Vec::new();
+        }
+        let Some(pipes) = self.prefill_pipelines(f.eye_color, f.masked_frame) else {
+            return Vec::new();
+        };
+        let format = if f.masked_frame {
+            HDR_FORMAT
+        } else {
+            self.format
+        };
+        let mode = (
+            f.enhanced,
+            f.masked_frame,
+            format,
+            self.options.msaa,
+            rt_gbuf() && !f.eye_color,
+        );
+        self.record_cached_window_bundles(
+            &self.history.prefill_bundles,
+            scene,
+            f,
+            plan.prefill_batches(),
+            mode,
+            |pipe| &pipes[pipe as usize],
+        )
     }
 }
 

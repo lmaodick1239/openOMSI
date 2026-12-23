@@ -483,6 +483,8 @@ impl Renderer {
         self.tone.probe = None;
         self.lights.vol_fog = None;
         self.history.main_bundles = Default::default();
+        self.history.cab_bundles = Default::default();
+        self.history.prefill_bundles = Default::default();
         self.history.mirror_bundles = Default::default();
         scene.camera_bind_group = None;
         scene.ground_camera_bind_group = None;
@@ -1140,6 +1142,8 @@ impl Renderer {
         let mirror_queries =
             self.plan_mirror_queries(scene, &f, &plan, camera, projection.is_none());
         let main_bundles = self.record_main_bundles(scene, &f, &plan);
+        let cab_bundles = self.record_cab_bundles(scene, &f, &plan);
+        let prefill_bundles = self.record_prefill_bundles(scene, &f, &plan);
         clock.stage(self, "bundles", "mirror.bundles");
         // up to three command buffers, finished side by side (see below): the shadow maps,
         // the depth prepass with the ambient occlusion, and the picture itself. Skip creating
@@ -1256,6 +1260,8 @@ impl Renderer {
             &f,
             &plan,
             &main_bundles,
+            &cab_bundles,
+            &prefill_bundles,
             indirect.as_ref(),
             &mut timers,
         );

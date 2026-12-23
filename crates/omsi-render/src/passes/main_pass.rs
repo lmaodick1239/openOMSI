@@ -26,6 +26,10 @@ struct MainTargets<'t> {
     )>,
     /// the bundles of the last part (all of them when the pass is not split)
     bundles: &'t [wgpu::RenderBundle],
+    /// cached bundles for the player's cab draws (empty when drawn directly/MDI)
+    cab_bundles: &'t [wgpu::RenderBundle],
+    /// cached bundles for MSAA depth prefill (empty when drawn directly/MDI)
+    prefill_bundles: &'t [wgpu::RenderBundle],
     /// Indirect draw argument offsets when `MULTI_DRAW_INDIRECT` is active.
     indirect: Option<&'t IndirectOffsets>,
 }
@@ -48,6 +52,8 @@ impl Renderer {
         f: &FrameCtx,
         plan: &DrawPlan,
         main_bundles: &[wgpu::RenderBundle],
+        cab_bundles: &[wgpu::RenderBundle],
+        prefill_bundles: &[wgpu::RenderBundle],
         indirect: Option<&IndirectOffsets>,
         timers: &mut PassTimers,
     ) -> Vec<wgpu::CommandEncoder> {
@@ -144,12 +150,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
-            let pane_ind = indirect
-                .and_then(|o| o.pane_depth)
-                .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
-            encode_batches_mdi(&mut pass, scene, panes, pane_ind, |pipe| {
-                &mask.panes[pipe as usize]
-            });
+            encode_batches(&mut pass, scene, panes, |pipe| &mask.panes[pipe as usize]);
             Some((
                 &cut[..],
                 if f.masked_frame {
@@ -258,6 +259,8 @@ impl Renderer {
                 prefill,
                 masked,
                 bundles: &main_bundles[tail..],
+                cab_bundles,
+                prefill_bundles,
                 indirect,
             };
             for g in 0..parts.saturating_sub(1) {
@@ -295,9 +298,9 @@ impl Renderer {
         f: &FrameCtx,
         batches: &[Batch],
         pipes: &'p [wgpu::RenderPipeline; 6],
+        bundles: &'p [wgpu::RenderBundle],
         indirect: Option<&IndirectOffsets>,
     ) {
-        pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
         // Alpha-tested colour draws use alpha-to-coverage, which covers a cut-out's
         // edge in part: those samples must keep the depth of what lies behind (or the
         // sky shows through the houses behind the foliage), so a cut-out lays only the
@@ -311,6 +314,12 @@ impl Renderer {
             };
             *self.counts.borrow_mut().entry(key).or_default() += batches.len() as f64;
         }
+        if !bundles.is_empty() {
+            pass.execute_bundles(bundles.iter());
+            pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
+            return;
+        }
+        pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
         // (the pipelines: plain, cut-out and transmap depth, each without and with culling)
         let prefill_ind = indirect
             .and_then(|o| o.prefill)
@@ -523,14 +532,23 @@ impl Renderer {
                     f,
                     &plan.msaa_safe_batches,
                     self.prefill_pipelines(f.eye_color, f.masked_frame).unwrap(),
+                    &[],
                     mt.indirect,
                 );
                 section_stamp(&mut pass, prefill_timer, true);
             }
             if let Some((batches, pipes)) = prefill {
                 section_stamp(&mut pass, prefill_timer, false);
-                self.encode_prefill(&mut pass, scene, f, batches, pipes, mt.indirect);
-                encode_masked(&mut pass, scene, masked, mt.indirect);
+                self.encode_prefill(
+                    &mut pass,
+                    scene,
+                    f,
+                    batches,
+                    pipes,
+                    mt.prefill_bundles,
+                    mt.indirect,
+                );
+                encode_masked(&mut pass, scene, masked);
                 section_stamp(&mut pass, prefill_timer, true);
             }
             if sky_late {
@@ -573,6 +591,8 @@ impl Renderer {
             prefill,
             masked,
             bundles,
+            cab_bundles: _,
+            prefill_bundles: _,
             indirect: _,
         } = *mt;
         // the enhanced pass's screen mask beside the picture (see `MASK_FORMAT`)
@@ -716,13 +736,22 @@ impl Renderer {
                 f,
                 &plan.msaa_safe_batches,
                 pipes,
+                &[],
                 mt.indirect,
             );
             section_stamp(&mut pass, prefill_timer, true);
         } else if let Some((batches, pipes)) = prefill {
             section_stamp(&mut pass, prefill_timer, false);
-            self.encode_prefill(&mut pass, scene, f, batches, pipes, mt.indirect);
-            encode_masked(&mut pass, scene, masked, mt.indirect);
+            self.encode_prefill(
+                &mut pass,
+                scene,
+                f,
+                batches,
+                pipes,
+                mt.prefill_bundles,
+                mt.indirect,
+            );
+            encode_masked(&mut pass, scene, masked);
             section_stamp(&mut pass, prefill_timer, true);
             if sky_late {
                 self.encode_sky(&mut pass, scene, sky_pipe);
@@ -775,7 +804,7 @@ impl Renderer {
             "subpass: main overlays",
         );
         section_stamp(&mut pass, late_timer, false);
-        self.encode_main_late(&mut pass, scene, f, plan, pp, mt.indirect);
+        self.encode_main_late(&mut pass, scene, f, plan, pp, mt.cab_bundles, mt.indirect);
         if let Some(s) = sun_sight {
             self.encode_sun_sight(&mut pass, scene, pp, s);
         }
@@ -815,6 +844,7 @@ impl Renderer {
         f: &FrameCtx,
         plan: &DrawPlan,
         pp: &'p PassPipelines,
+        cab_bundles: &'p [wgpu::RenderBundle],
         indirect: Option<&IndirectOffsets>,
     ) {
         let lighting = f.lighting;
@@ -927,12 +957,17 @@ impl Renderer {
         let coronas_on = scene.corona_count > 0 && !f.env.no_coronas;
         for late in [false, true] {
             if late && !cab_batches.is_empty() {
-                pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
-                let cab_ind = indirect
-                    .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.cab)));
-                encode_batches_mdi(pass, scene, cab_batches, cab_ind, |pipe| {
-                    main_pipeline(pp, pipe)
-                });
+                if !cab_bundles.is_empty() {
+                    pass.execute_bundles(cab_bundles.iter());
+                    pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
+                } else {
+                    pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
+                    let cab_ind = indirect
+                        .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.cab)));
+                    encode_batches_mdi(pass, scene, cab_batches, cab_ind, |pipe| {
+                        main_pipeline(pp, pipe)
+                    });
+                }
             }
             if let Some(cb) = scene.corona_buf.as_ref().filter(|_| coronas_on) {
                 pass.set_pipeline(&pp.corona_pipeline);
@@ -978,15 +1013,9 @@ fn encode_masked<'p>(
     pass: &mut wgpu::RenderPass<'p>,
     scene: &'p Scene,
     masked: Option<(&[Batch], &'p [wgpu::RenderPipeline; 2], &'p wgpu::BindGroup)>,
-    indirect: Option<&IndirectOffsets>,
 ) {
     if let Some((batches, pipes, bg)) = masked {
         pass.set_bind_group(3, bg, &[]);
-        let masked_ind = indirect
-            .and_then(|o| o.masked)
-            .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
-        encode_batches_mdi(pass, scene, batches, masked_ind, |pipe| {
-            &pipes[pipe as usize]
-        });
+        encode_batches(pass, scene, batches, |pipe| &pipes[pipe as usize]);
     }
 }

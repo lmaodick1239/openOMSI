@@ -76,8 +76,6 @@ pub(crate) struct IndirectOffsets {
     pub(crate) cab: u32,
     pub(crate) prepass: Option<u32>,
     pub(crate) prefill: Option<u32>,
-    pub(crate) pane_depth: Option<u32>,
-    pub(crate) masked: Option<u32>,
     pub(crate) shadow: [u32; crate::SHADOW_LISTS],
 }
 
@@ -610,17 +608,17 @@ pub(crate) fn bundle_chunks<'b>(
 /// batches' order (the blended ones are far to near). A chunk with a bundle in `reuse` (the
 /// same batches recorded before) is not recorded again; None where a part could not be
 /// recorded.
-pub(crate) fn record_bundles(
+pub(crate) fn record_bundles_with<'p>(
     device: &wgpu::Device,
     pool: Option<&rayon::ThreadPool>,
-    scene: &Scene,
+    scene: &'p Scene,
     chunks: &[&[Batch]],
     reuse: &[Option<wgpu::RenderBundle>],
-    pp: &PassPipelines,
     camera: &wgpu::BindGroup,
     format: wgpu::TextureFormat,
     samples: u32,
     surfaces: bool,
+    pipeline: impl Fn(u8) -> &'p wgpu::RenderPipeline + Sync,
 ) -> Vec<Option<wgpu::RenderBundle>> {
     let color_formats = [
         Some(format),
@@ -648,7 +646,7 @@ pub(crate) fn record_bundles(
                 multiview: None,
             });
         bundle.set_bind_group(0, camera, &[]);
-        encode_batches(&mut bundle, scene, chunk, |pipe| main_pipeline(pp, pipe));
+        encode_batches(&mut bundle, scene, chunk, &pipeline);
         bundle.finish(&wgpu::RenderBundleDescriptor {
             label: Some("main pass part"),
         })
@@ -683,6 +681,32 @@ pub(crate) fn record_bundles(
         return vec![part(0)];
     }
     run_parts(pool, chunks.len(), part)
+}
+
+pub(crate) fn record_bundles(
+    device: &wgpu::Device,
+    pool: Option<&rayon::ThreadPool>,
+    scene: &Scene,
+    chunks: &[&[Batch]],
+    reuse: &[Option<wgpu::RenderBundle>],
+    pp: &PassPipelines,
+    camera: &wgpu::BindGroup,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    surfaces: bool,
+) -> Vec<Option<wgpu::RenderBundle>> {
+    record_bundles_with(
+        device,
+        pool,
+        scene,
+        chunks,
+        reuse,
+        camera,
+        format,
+        samples,
+        surfaces,
+        |pipe| main_pipeline(pp, pipe),
+    )
 }
 
 /// The sun's and the lamps' shadow maps, their pipelines, and the cascades as last drawn.
@@ -732,6 +756,10 @@ pub(crate) struct ViewHistory {
     /// The window's main-pass bundles as last recorded, with what they were made of (see
     /// `record_main_bundles`).
     pub(crate) main_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
+    /// The window's cab-pass bundles as last recorded (400+ cab batches cached across frames).
+    pub(crate) cab_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
+    /// The window's MSAA depth-prefill bundles as last recorded (600+ prefill batches cached across frames).
+    pub(crate) prefill_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
     /// The same for each mirror (by its picture's texture), the latest last.
     pub(crate) mirror_bundles: std::cell::RefCell<Vec<(TextureId, passes::batch::MainBundles)>>,
     /// The window's last main pass: bundles recorded anew and bundles kept from the frame

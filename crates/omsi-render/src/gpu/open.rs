@@ -1334,6 +1334,8 @@ fn new_view_history() -> ViewHistory {
         xr_culling: Default::default(),
         flicker: std::cell::RefCell::new(HashMap::new()),
         main_bundles: Default::default(),
+        cab_bundles: Default::default(),
+        prefill_bundles: Default::default(),
         mirror_bundles: Default::default(),
         bundle_stats: Default::default(),
         cull_drawn: std::cell::RefCell::new(Vec::new()),
