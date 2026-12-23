@@ -608,35 +608,23 @@ pub(crate) fn bundle_chunks<'b>(
 /// batches' order (the blended ones are far to near). A chunk with a bundle in `reuse` (the
 /// same batches recorded before) is not recorded again; None where a part could not be
 /// recorded.
-pub(crate) fn record_bundles_with<'p>(
+pub(crate) fn record_bundles_with_formats<'p>(
     device: &wgpu::Device,
     pool: Option<&rayon::ThreadPool>,
     scene: &'p Scene,
     chunks: &[&[Batch]],
     reuse: &[Option<wgpu::RenderBundle>],
-    camera: &wgpu::BindGroup,
-    format: wgpu::TextureFormat,
+    camera: &'p wgpu::BindGroup,
+    extra_bg: Option<(u32, &'p wgpu::BindGroup)>,
+    color_formats: &[Option<wgpu::TextureFormat>],
     samples: u32,
-    surfaces: bool,
     pipeline: impl Fn(u8) -> &'p wgpu::RenderPipeline + Sync,
 ) -> Vec<Option<wgpu::RenderBundle>> {
-    let color_formats = [
-        Some(format),
-        Some(MASK_FORMAT),
-        Some(GBUF_FORMAT),
-        Some(AUX_FORMAT),
-    ];
     let record = |chunk: &[Batch]| -> wgpu::RenderBundle {
         let mut bundle =
             device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
                 label: Some("main pass part"),
-                color_formats: &color_formats[..if format != HDR_FORMAT {
-                    1
-                } else if surfaces {
-                    4
-                } else {
-                    2
-                }],
+                color_formats,
                 depth_stencil: Some(wgpu::RenderBundleDepthStencil {
                     format: DEPTH_FORMAT,
                     depth_read_only: false,
@@ -646,6 +634,9 @@ pub(crate) fn record_bundles_with<'p>(
                 multiview: None,
             });
         bundle.set_bind_group(0, camera, &[]);
+        if let Some((slot, bg)) = extra_bg {
+            bundle.set_bind_group(slot, bg, &[]);
+        }
         encode_batches(&mut bundle, scene, chunk, &pipeline);
         bundle.finish(&wgpu::RenderBundleDescriptor {
             label: Some("main pass part"),
@@ -681,6 +672,45 @@ pub(crate) fn record_bundles_with<'p>(
         return vec![part(0)];
     }
     run_parts(pool, chunks.len(), part)
+}
+
+pub(crate) fn record_bundles_with<'p>(
+    device: &wgpu::Device,
+    pool: Option<&rayon::ThreadPool>,
+    scene: &'p Scene,
+    chunks: &[&[Batch]],
+    reuse: &[Option<wgpu::RenderBundle>],
+    camera: &'p wgpu::BindGroup,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    surfaces: bool,
+    pipeline: impl Fn(u8) -> &'p wgpu::RenderPipeline + Sync,
+) -> Vec<Option<wgpu::RenderBundle>> {
+    let color_formats = [
+        Some(format),
+        Some(MASK_FORMAT),
+        Some(GBUF_FORMAT),
+        Some(AUX_FORMAT),
+    ];
+    let n = if format != HDR_FORMAT {
+        1
+    } else if surfaces {
+        4
+    } else {
+        2
+    };
+    record_bundles_with_formats(
+        device,
+        pool,
+        scene,
+        chunks,
+        reuse,
+        camera,
+        None,
+        &color_formats[..n],
+        samples,
+        pipeline,
+    )
 }
 
 pub(crate) fn record_bundles(
@@ -760,8 +790,16 @@ pub(crate) struct ViewHistory {
     pub(crate) cab_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
     /// The window's MSAA depth-prefill bundles as last recorded (600+ prefill batches cached across frames).
     pub(crate) prefill_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
+    /// The window's masked depth-prefill bundles (`cut_items`, ~350 batches inside the main pass).
+    pub(crate) masked_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
+    /// The window's depth-only pane-mask bundles (`pane_items`).
+    pub(crate) pane_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
+    /// The window's single-sampled depth-prepass bundles (1000+ batches).
+    pub(crate) prepass_bundles: std::cell::RefCell<Option<passes::batch::MainBundles>>,
     /// The same for each mirror (by its picture's texture), the latest last.
     pub(crate) mirror_bundles: std::cell::RefCell<Vec<(TextureId, passes::batch::MainBundles)>>,
+    /// Cached cab-pass bundles for each mirror (by its picture's texture).
+    pub(crate) mirror_cab_bundles: std::cell::RefCell<Vec<(TextureId, passes::batch::MainBundles)>>,
     /// The window's last main pass: bundles recorded anew and bundles kept from the frame
     /// before (the tests check the reuse by it).
     pub(crate) bundle_stats: std::cell::Cell<(usize, usize)>,

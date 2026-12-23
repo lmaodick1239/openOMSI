@@ -72,6 +72,8 @@ pub(crate) fn ao_sampling(cheap: bool) -> (u32, u32) {
 pub(crate) struct AoTargets {
     pub(crate) size: (u32, u32),
     pub(crate) divisor: u32,
+    pub(crate) depth_divisor: u32,
+    pub(crate) full_depth: bool,
     pub(crate) samples: u32,
     pub(crate) depth_view: wgpu::TextureView,
     /// (the texture itself, to read the depth back for the photo mode)
@@ -250,13 +252,18 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn ensure_ao(&mut self, w: u32, h: u32, bounce: bool) -> bool {
+    pub(crate) fn ensure_ao(&mut self, w: u32, h: u32, bounce: bool, full_depth: bool) -> bool {
         let (divisor, samples) = ao_sampling(self.options.cheap_ao());
         if self
             .targets
             .ao
             .as_ref()
-            .map(|a| a.size == (w, h) && a.divisor == divisor && (a.bounce || !bounce))
+            .map(|a| {
+                a.size == (w, h)
+                    && a.divisor == divisor
+                    && (a.bounce || !bounce)
+                    && (a.full_depth || !full_depth)
+            })
             .unwrap_or(false)
         {
             return false;
@@ -266,9 +273,20 @@ impl Renderer {
             height: h,
             depth_or_array_layers: 1,
         };
+        // SSAO and its history use half/quarter size. When only SSAO reads the prepass
+        // depth (MSAA > 1 without puddles/rain-film/Enhanced/temporal/readback), render
+        // the prepass depth directly at `ao_size` so SSAO avoids 4x over-rasterization
+        // and strided full-res depth loads.
+        let ao_size = wgpu::Extent3d {
+            width: w.div_ceil(divisor),
+            height: h.div_ceil(divisor),
+            depth_or_array_layers: 1,
+        };
+        let depth_size = if full_depth { size } else { ao_size };
+        let depth_divisor = if full_depth { divisor } else { 1 };
         let depth = self.device.tracked_texture(&wgpu::TextureDescriptor {
             label: Some("prepass depth"),
-            size,
+            size: depth_size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -279,12 +297,6 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        // SSAO and its history use the same resolution; depth remains full-size.
-        let ao_size = wgpu::Extent3d {
-            width: w.div_ceil(divisor),
-            height: h.div_ceil(divisor),
-            depth_or_array_layers: 1,
-        };
         let mk = |label: &str| {
             self.device.tracked_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -414,6 +426,8 @@ impl Renderer {
         self.targets.ao = Some(AoTargets {
             size: (w, h),
             divisor,
+            depth_divisor,
+            full_depth,
             samples,
             depth_view,
             depth_tex: depth.clone(),

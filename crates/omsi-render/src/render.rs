@@ -1144,6 +1144,7 @@ impl Renderer {
         let main_bundles = self.record_main_bundles(scene, &f, &plan);
         let cab_bundles = self.record_cab_bundles(scene, &f, &plan);
         let prefill_bundles = self.record_prefill_bundles(scene, &f, &plan);
+        let prepass_bundles = self.record_prepass_bundles(scene, &f, &plan);
         clock.stage(self, "bundles", "mirror.bundles");
         // up to three command buffers, finished side by side (see below): the shadow maps,
         // the depth prepass with the ambient occlusion, and the picture itself. Skip creating
@@ -1220,6 +1221,7 @@ impl Renderer {
                 scene,
                 &f,
                 prepass_batches,
+                &prepass_bundles,
                 indirect.as_ref(),
                 &mut timers,
             );

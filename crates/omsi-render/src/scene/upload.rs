@@ -591,12 +591,16 @@ impl Renderer {
         };
         let window_bundles =
             !f.env.no_bundles && f.with_overlays && f.projection.is_none() && !f.second_eye;
+        let cab_bundled = !f.env.no_bundles
+            && f.projection.is_none()
+            && !f.second_eye
+            && (f.with_overlays || f.exclude_texture.is_some());
         let main = if include_main {
             push(scratch, &plan.main_batches)
         } else {
             0
         };
-        let cab = if window_bundles {
+        let cab = if cab_bundled {
             0
         } else {
             push(scratch, &plan.cab_batches)
@@ -606,7 +610,9 @@ impl Renderer {
         } else {
             &plan.prepass_batches
         };
-        let prepass = (f.prepass_on && !prepass_slice.is_empty())
+        let prepass = (f.prepass_on
+            && (!window_bundles || f.temporal_frame)
+            && !prepass_slice.is_empty())
             .then(|| push(scratch, prepass_slice));
         let msaa_prepass = plan.msaa_prepass(self, f);
         let presurface_prefill = plan.presurface_prefill(self, f);

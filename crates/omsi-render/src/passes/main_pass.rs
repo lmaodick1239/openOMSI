@@ -23,6 +23,7 @@ struct MainTargets<'t> {
         &'t [Batch],
         &'t [wgpu::RenderPipeline; 2],
         &'t wgpu::BindGroup,
+        &'t [wgpu::RenderBundle],
     )>,
     /// the bundles of the last part (all of them when the pass is not split)
     bundles: &'t [wgpu::RenderBundle],
@@ -129,38 +130,54 @@ impl Renderer {
             .then_some(())
             .and(self.prefill_pipelines(f.eye_color, f.masked_frame))
             .map(|pipes| (plan.prefill_batches(), pipes));
-        let masked = prefill.filter(|_| want_mask).and_then(|_| {
-            let (panes, cut) = plan.masked.as_ref()?;
-            let mask = self.pane_mask.as_ref()?;
-            let (_, view, bg) = self.pane_depth.as_ref()?;
-            let pass_encoder = lead.as_mut().unwrap_or(&mut *encoder);
-            let mut pass = pass_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pane depth"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: pass_timer(timers.set.as_ref(), &mut timers.timed, "pane depth"),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
-            encode_batches(&mut pass, scene, panes, |pipe| &mask.panes[pipe as usize]);
-            Some((
-                &cut[..],
-                if f.masked_frame {
+        let masked_bundles_owned: Vec<wgpu::RenderBundle>;
+        let masked = if let Some((panes, cut)) = prefill
+            .filter(|_| want_mask)
+            .and_then(|_| plan.masked.as_ref())
+        {
+            if let (Some(mask), Some((_, view, bg))) =
+                (self.pane_mask.as_ref(), self.pane_depth.as_ref())
+            {
+                let pane_bundles = self.record_pane_bundles(scene, f, panes, &mask.panes);
+                let masked_pipes = if f.masked_frame {
                     &mask.prefill
                 } else {
                     &mask.vanilla_prefill
-                },
-                bg,
-            ))
-        });
+                };
+                masked_bundles_owned = self.record_masked_bundles(scene, f, cut, masked_pipes, bg);
+                let pass_encoder = lead.as_mut().unwrap_or(&mut *encoder);
+                let mut pass = pass_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pane depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: pass_timer(
+                        timers.set.as_ref(),
+                        &mut timers.timed,
+                        "pane depth",
+                    ),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if !pane_bundles.is_empty() {
+                    pass.execute_bundles(pane_bundles.iter());
+                } else {
+                    pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
+                    encode_batches(&mut pass, scene, panes, |pipe| &mask.panes[pipe as usize]);
+                }
+                Some((&cut[..], masked_pipes, bg, &masked_bundles_owned[..]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut main_parts: Vec<wgpu::CommandEncoder> = Vec::new();
         {
             // The enhanced sky dome was meant to cover everything, so this used to clear to
@@ -1012,10 +1029,20 @@ impl Renderer {
 fn encode_masked<'p>(
     pass: &mut wgpu::RenderPass<'p>,
     scene: &'p Scene,
-    masked: Option<(&[Batch], &'p [wgpu::RenderPipeline; 2], &'p wgpu::BindGroup)>,
+    masked: Option<(
+        &[Batch],
+        &'p [wgpu::RenderPipeline; 2],
+        &'p wgpu::BindGroup,
+        &'p [wgpu::RenderBundle],
+    )>,
 ) {
-    if let Some((batches, pipes, bg)) = masked {
-        pass.set_bind_group(3, bg, &[]);
-        encode_batches(pass, scene, batches, |pipe| &pipes[pipe as usize]);
+    if let Some((batches, pipes, bg, bundles)) = masked {
+        if !bundles.is_empty() {
+            pass.execute_bundles(bundles.iter());
+            pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
+        } else {
+            pass.set_bind_group(3, bg, &[]);
+            encode_batches(pass, scene, batches, |pipe| &pipes[pipe as usize]);
+        }
     }
 }

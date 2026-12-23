@@ -657,19 +657,36 @@ impl Renderer {
         // window's picture and a mirror's) for the few thousand cells lamps reach.
         let cells = side * side;
         let mut grid = std::mem::take(&mut scene.grid_scratch);
-        if grid.len() != cells * LIGHT_CELL_CAP {
+        let mut counts = std::mem::take(&mut scene.grid_counts);
+        let mut rank = std::mem::take(&mut scene.grid_rank);
+        let grid_init = grid.len() != cells * LIGHT_CELL_CAP
+            || counts.len() != cells
+            || rank.len() != cells;
+        if grid_init {
             grid.clear();
             grid.resize(cells * LIGHT_CELL_CAP, u32::MAX);
+            counts.clear();
+            counts.resize(cells, 0);
+            rank.clear();
+            rank.resize(cells, [0; 3]);
+            scene.grid_filled.clear();
+        } else {
+            for &c in &scene.grid_filled {
+                let ci = c as usize;
+                let base = ci * LIGHT_CELL_CAP;
+                grid[base..base + LIGHT_CELL_CAP].fill(u32::MAX);
+                counts[ci] = 0;
+                rank[ci] = [0; 3];
+            }
             scene.grid_filled.clear();
         }
-        for &c in &scene.grid_filled {
-            let base = c as usize * LIGHT_CELL_CAP;
-            grid[base..base + LIGHT_CELL_CAP].fill(u32::MAX);
+        if scene.lights.is_empty() && !lamp_shadows {
+            scene.grid_counts = counts;
+            scene.grid_rank = rank;
+            self.lights.cookies.append(&mut gpu_lights);
+            self.send_lights(scene, gpu_lights, grid);
+            return ([origin[0], origin[1], 0.0, side as f32], Vec::new());
         }
-        scene.grid_filled.clear();
-        let mut counts = std::mem::take(&mut scene.grid_counts);
-        counts.clear();
-        counts.resize(cells, 0);
         let mut strength = std::mem::take(&mut scene.grid_strength);
         strength.resize(cells * LIGHT_CELL_CAP, 0.0);
         let cap = if enhanced {
@@ -696,10 +713,6 @@ impl Renderer {
         order.extend(map_lamps);
         let mut road_light_end = 0u32;
         let mut replaced_cells: Vec<usize> = Vec::new();
-        // A rejected candidate must not scan the entire full cell again.
-        let mut rank = std::mem::take(&mut scene.grid_rank);
-        rank.clear();
-        rank.resize(cells, [0; 3]);
         let weakest_of = |strength: &[f32], base: usize| {
             (0..cap)
                 .min_by(|&a, &b| strength[base + a].total_cmp(&strength[base + b]))
@@ -1177,6 +1190,11 @@ impl Renderer {
         cab: Option<&(DVec3, f64, [f32; 6])>,
         sun_glow: bool,
     ) {
+        if scene.coronas.is_empty() {
+            scene.corona_count = 0;
+            scene.corona_runs.clear();
+            return;
+        }
         let ro = scene.render_origin;
         // the sun's glow as much as the sun is in sight, and only where it is drawn
         // (sun_glow.rs); drawn after the cab, over the whole picture, as Omsi.exe draws it

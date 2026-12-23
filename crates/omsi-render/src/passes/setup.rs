@@ -356,9 +356,13 @@ impl Renderer {
             && self.ground_eligible();
         let prepass_reach = if depth_wanted || env.no_ao_reach {
             f32::MAX
-        } else {
+        } else if enhanced {
             AO_PREPASS_REACH
+        } else {
+            // Vanilla/Vanilla+ SSAO fades linearly to 1.0 by 200 m (ssao.wgsl).
+            200.0
         };
+        let full_prepass_depth = depth_wanted || self.options.msaa <= 1;
         // (only the bind group is made again, by `upload_draw_list`: dropping the instance
         // buffers for it wrote every instance's entries again at each render-scale step)
         if prepass_on
@@ -366,6 +370,7 @@ impl Renderer {
                 width,
                 height,
                 crate::lighting::bounce_wanted(ao_on, enhanced_frame, self.street_light()),
+                full_prepass_depth,
             )
         {
             // a new AO texture: the camera bind group must point at it

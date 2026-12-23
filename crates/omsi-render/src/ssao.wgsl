@@ -38,7 +38,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 }
 
 fn ao_div() -> i32 {
-    return max(2, i32(p.shift.z));
+    return max(1, i32(p.shift.z));
 }
 
 // view-space position from a half-res AO pixel and its raw depth value (reversed Z)

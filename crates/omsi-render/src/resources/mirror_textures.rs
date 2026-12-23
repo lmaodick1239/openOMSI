@@ -49,6 +49,10 @@ impl Renderer {
             .mirror_bundles
             .borrow_mut()
             .retain(|m| m.0 != id);
+        self.history
+            .mirror_cab_bundles
+            .borrow_mut()
+            .retain(|m| m.0 != id);
         // the materials sampling this texture still bind the old view: without a
         // rebind they would keep showing the frozen old texture forever (the new
         // bind groups also break the kept main bundles' resource check, so the

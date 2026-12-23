@@ -11,6 +11,7 @@ impl Renderer {
         scene: &Scene,
         f: &FrameCtx,
         prepass_batches: &[Batch],
+        prepass_bundles: &[wgpu::RenderBundle],
         indirect: Option<&IndirectOffsets>,
         timers: &mut PassTimers,
     ) {
@@ -40,7 +41,7 @@ impl Renderer {
                     shift: [
                         proj.z_axis.x,
                         proj.z_axis.y,
-                        ao.divisor as f32,
+                        ao.depth_divisor as f32,
                         ao.samples as f32,
                     ],
                     wide: if f.enhanced_frame {
@@ -114,19 +115,23 @@ impl Renderer {
                     pass.set_pipeline(&p.sky);
                     pass.draw(0..3, 0..1);
                 }
-                let prepass_ind = indirect
-                    .and_then(|o| o.prepass)
-                    .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
-                encode_batches_mdi(
-                    &mut pass,
-                    scene,
-                    prepass_batches,
-                    prepass_ind,
-                    |pipe| match motion {
-                        Some((p, _, _)) => &p.prepass[pipe as usize],
-                        None => &self.prepass_pipelines[pipe as usize],
-                    },
-                );
+                if motion.is_none() && !prepass_bundles.is_empty() {
+                    pass.execute_bundles(prepass_bundles.iter());
+                } else {
+                    let prepass_ind = indirect
+                        .and_then(|o| o.prepass)
+                        .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
+                    encode_batches_mdi(
+                        &mut pass,
+                        scene,
+                        prepass_batches,
+                        prepass_ind,
+                        |pipe| match motion {
+                            Some((p, _, _)) => &p.prepass[pipe as usize],
+                            None => &self.prepass_pipelines[pipe as usize],
+                        },
+                    );
+                }
             }
             for (pipe, bg, target, pass_label) in [
                 (
