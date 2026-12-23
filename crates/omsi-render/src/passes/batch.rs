@@ -974,7 +974,12 @@ impl Renderer {
                 self.options.msaa,
                 rt_gbuf() && !f.eye_color,
             );
-            let chunks = bundle_chunks(self.encoding_pool.as_ref(), batches);
+            let pool = f.pool(self.encoding_pool.as_ref());
+            let chunks = if f.secondary() {
+                vec![batches]
+            } else {
+                bundle_chunks(pool, batches)
+            };
             let mut reuse: Vec<Option<wgpu::RenderBundle>> = vec![None; chunks.len()];
             // (what a part binds is kept once its batches repeat: while driving they change every frame)
             let mut repeated = vec![false; chunks.len()];
@@ -987,17 +992,24 @@ impl Renderer {
             {
                 if let Some(c) = last {
                     if c.mode == mode && c.camera == *camera {
+                        let same_epoch = c.scene_serial == scene.serial
+                            && c.resource_epoch.get() == scene.resource_epoch;
                         for (k, chunk) in chunks.iter().enumerate() {
                             if let Some((_, r, bundle)) =
                                 c.parts.get(k).filter(|(b, ..)| *b == **chunk)
                             {
                                 repeated[k] = true;
-                                if r.as_ref().is_some_and(|r| same_resources(scene, chunk, r)) {
+                                if r.as_ref()
+                                    .is_some_and(|r| same_epoch || same_resources(scene, chunk, r))
+                                {
                                     reuse[k] = Some(bundle.clone());
                                 }
                             }
                         }
                         if reuse.iter().all(Option::is_some) && c.parts.len() == chunks.len() {
+                            if !same_epoch && c.scene_serial == scene.serial {
+                                c.resource_epoch.set(scene.resource_epoch);
+                            }
                             if kept {
                                 self.history.bundle_stats.set((0, reuse.len()));
                             }
@@ -1014,7 +1026,7 @@ impl Renderer {
             }
             let bundles = record_bundles(
                 &self.device,
-                self.encoding_pool.as_ref(),
+                pool,
                 scene,
                 &chunks,
                 &reuse,
@@ -1033,6 +1045,8 @@ impl Renderer {
                 mode,
                 camera: camera.clone(),
                 extra_bg: None,
+                scene_serial: scene.serial,
+                resource_epoch: std::cell::Cell::new(scene.resource_epoch),
                 parts: chunks
                     .iter()
                     .zip(&bundles)
@@ -1091,17 +1105,24 @@ impl Renderer {
             let prev = slot.borrow();
             if let Some(c) = prev.as_ref() {
                 if c.mode == mode && c.camera == *camera && c.extra_bg.as_ref() == extra_ref {
+                    let same_epoch = c.scene_serial == scene.serial
+                        && c.resource_epoch.get() == scene.resource_epoch;
                     for (k, chunk) in chunks.iter().enumerate() {
                         if let Some((_, r, bundle)) =
                             c.parts.get(k).filter(|(b, ..)| *b == **chunk)
                         {
                             repeated[k] = true;
-                            if r.as_ref().is_some_and(|r| same_resources(scene, chunk, r)) {
+                            if r.as_ref()
+                                .is_some_and(|r| same_epoch || same_resources(scene, chunk, r))
+                            {
                                 reuse[k] = Some(bundle.clone());
                             }
                         }
                     }
                     if reuse.iter().all(Option::is_some) && c.parts.len() == chunks.len() {
+                        if !same_epoch && c.scene_serial == scene.serial {
+                            c.resource_epoch.set(scene.resource_epoch);
+                        }
                         return reuse.into_iter().flatten().collect();
                     }
                 }
@@ -1124,6 +1145,8 @@ impl Renderer {
             mode,
             camera: camera.clone(),
             extra_bg: extra_ref.cloned(),
+            scene_serial: scene.serial,
+            resource_epoch: std::cell::Cell::new(scene.resource_epoch),
             parts: chunks
                 .iter()
                 .zip(&bundles)
@@ -1197,24 +1220,36 @@ impl Renderer {
             return Vec::new();
         };
         let camera = scene.camera_bind_group.as_ref().expect("camera bind group");
-        let chunks = bundle_chunks(self.encoding_pool.as_ref(), &plan.cab_batches);
+        let pool = f.pool(self.encoding_pool.as_ref());
+        let chunks = if f.secondary() {
+            vec![&plan.cab_batches[..]]
+        } else {
+            bundle_chunks(pool, &plan.cab_batches)
+        };
         let mut reuse: Vec<Option<wgpu::RenderBundle>> = vec![None; chunks.len()];
         let mut repeated = vec![false; chunks.len()];
         {
             let mirrors = self.history.mirror_cab_bundles.borrow();
             if let Some(c) = mirrors.iter().find(|m| m.0 == mirror_tex).map(|m| &m.1) {
                 if c.mode == mode && c.camera == *camera {
+                    let same_epoch = c.scene_serial == scene.serial
+                        && c.resource_epoch.get() == scene.resource_epoch;
                     for (k, chunk) in chunks.iter().enumerate() {
                         if let Some((_, r, bundle)) =
                             c.parts.get(k).filter(|(b, ..)| *b == **chunk)
                         {
                             repeated[k] = true;
-                            if r.as_ref().is_some_and(|r| same_resources(scene, chunk, r)) {
+                            if r.as_ref()
+                                .is_some_and(|r| same_epoch || same_resources(scene, chunk, r))
+                            {
                                 reuse[k] = Some(bundle.clone());
                             }
                         }
                     }
                     if reuse.iter().all(Option::is_some) && c.parts.len() == chunks.len() {
+                        if !same_epoch && c.scene_serial == scene.serial {
+                            c.resource_epoch.set(scene.resource_epoch);
+                        }
                         return reuse.into_iter().flatten().collect();
                     }
                 }
@@ -1222,7 +1257,7 @@ impl Renderer {
         }
         let bundles = record_bundles_with_formats(
             &self.device,
-            self.encoding_pool.as_ref(),
+            pool,
             scene,
             &chunks,
             &reuse,
@@ -1245,6 +1280,8 @@ impl Renderer {
                     mode,
                     camera: camera.clone(),
                     extra_bg: None,
+                    scene_serial: scene.serial,
+                    resource_epoch: std::cell::Cell::new(scene.resource_epoch),
                     parts: chunks
                         .iter()
                         .zip(&bundles)
@@ -1404,6 +1441,8 @@ pub(crate) struct MainBundles {
     mode: (bool, bool, wgpu::TextureFormat, u32, bool),
     camera: wgpu::BindGroup,
     extra_bg: Option<wgpu::BindGroup>,
+    scene_serial: u64,
+    resource_epoch: std::cell::Cell<u64>,
     /// each bundle with the batches it was recorded from and what they bound (once they repeat)
     parts: Vec<(Vec<Batch>, Option<Vec<BatchResources>>, wgpu::RenderBundle)>,
 }

@@ -254,12 +254,11 @@ fn depth_plane_normal(e: u32, fallback: vec3<f32>) -> vec3<f32> {
     return normalize(n);
 }
 
-fn scene_clip(e: u32, wp: vec4<f32>, nw: vec3<f32>) -> vec4<f32> {
+fn scene_clip_loaded(e: u32, wp: vec4<f32>, nw: vec3<f32>, surf: f32, encoded_level: f32) -> vec4<f32> {
     // Road surfaces (splines, the objects lying on them, a shadow blob) are pulled towards
     // the eye along the line of sight - the picture does not move, only the depth - so that
     // they win over the flush ground beside them. Code 0.9 keeps the surface shading without
     // the pull; painted ground (0.75) stays put.
-    let surf = inst_params[e * 2u + 1u].w;
     var cp = wp.xyz;
     if (surf > 0.9) {
         let to = wp.xyz - camera.cam_pos.xyz;
@@ -315,7 +314,9 @@ fn scene_clip(e: u32, wp: vec4<f32>, nw: vec3<f32>) -> vec4<f32> {
     // (The plane's distance is at least 5 % of the vertex's own: the edge of a curved mesh,
     // whose tangent plane runs through the eye, is not pulled metres forward.)
     let clip = camera.view_proj * vec4<f32>(cp, 1.0);
-    let encoded_level = models[e * 4u].w;
+    if (encoded_level == 0.0) {
+        return clip;
+    }
     let level_code = u32(round(abs(encoded_level)));
     var level = f32(level_code & 3u);
     if (level <= 0.0) {
@@ -352,6 +353,10 @@ fn scene_clip(e: u32, wp: vec4<f32>, nw: vec3<f32>) -> vec4<f32> {
         depth = min(depth, clip.z + at_eye * shared_cap / max(distance - shared_cap, 1e-9));
     }
     return vec4<f32>(clip.xy, depth, clip.w);
+}
+
+fn scene_clip(e: u32, wp: vec4<f32>, nw: vec3<f32>) -> vec4<f32> {
+    return scene_clip_loaded(e, wp, nw, inst_params[e * 2u + 1u].w, models[e * 4u].w);
 }
 
 fn is_tree_card() -> bool {
@@ -397,17 +402,24 @@ fn scene_vertex(in: VsIn, classic_lighting: bool) -> FsIn {
         out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
         return out;
     }
-    let m = model_matrix(e);
+    let mk = e * 4u;
+    let c0 = models[mk];
+    let m = mat4x4<f32>(
+        vec4<f32>(c0.xyz, 0.0),
+        vec4<f32>(models[mk + 1u].xyz, 0.0),
+        vec4<f32>(models[mk + 2u].xyz, 0.0),
+        models[mk + 3u],
+    );
     let wp = m * vec4<f32>(in.pos, 1.0) + vec4<f32>(tree_sway(in.pos, m), 0.0);
     let nw = (m * vec4<f32>(in.normal, 0.0)).xyz;
-    out.clip = scene_clip(e, wp, nw);
+    let params2 = inst_params[e * 2u + 1u];
+    out.clip = scene_clip_loaded(e, wp, nw, params2.w, c0.w);
     out.world = wp.xyz;
     out.local = in.pos;
     out.normal = safe_normal(nw);
     if (detailed_trees() && (is_tree_card() || (material.sway.x > 0.5 && material.sway.z - material.sway.y > 2.5))) {
         out.normal = tree_crown_normal(in.pos, m, out.normal);
     }
-    let params2 = inst_params[e * 2u + 1u];
     // Only the classic fragment shader consumes the vertex-lit specular and headlamp terms.
     // Enhanced computes both lighting contributions per fragment.
     if (classic_lighting) {
@@ -492,13 +504,25 @@ fn vs_depth(in: VsIn) -> DepthOut {
         out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
         return out;
     }
-    let m = model_matrix(e);
+    let mk = e * 4u;
+    let c0 = models[mk];
+    let m = mat4x4<f32>(
+        vec4<f32>(c0.xyz, 0.0),
+        vec4<f32>(models[mk + 1u].xyz, 0.0),
+        vec4<f32>(models[mk + 2u].xyz, 0.0),
+        models[mk + 3u],
+    );
     let wp = m * vec4<f32>(in.pos, 1.0) + vec4<f32>(tree_sway(in.pos, m), 0.0);
-    out.clip = scene_clip(e, wp, (m * vec4<f32>(in.normal, 0.0)).xyz);
+    let surf = inst_params[e * 2u + 1u].w;
+    var nw = vec3<f32>(0.0, 0.0, 1.0);
+    if (surf > 0.9 || c0.w != 0.0) {
+        nw = (m * vec4<f32>(in.normal, 0.0)).xyz;
+    }
+    out.clip = scene_clip_loaded(e, wp, nw, surf, c0.w);
     out.world = wp.xyz;
     out.uv = in.uv + pr.zw;
     out.params = pr;
-    out.surf = inst_params[e * 2u + 1u].w;
+    out.surf = surf;
     return out;
 }
 

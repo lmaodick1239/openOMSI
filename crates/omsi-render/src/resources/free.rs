@@ -81,6 +81,7 @@ impl Renderer {
             .borrow_mut()
             .retain(|queued| *queued != id);
         Self::mesh_slot_replaced(scene, id);
+        scene.resource_epoch = scene.resource_epoch.wrapping_add(1);
     }
 
     /// Release a texture (a material still using it keeps it alive until it is freed too).
@@ -135,6 +136,7 @@ impl Renderer {
             bind_group,
             look,
         };
+        scene.resource_epoch = scene.resource_epoch.wrapping_add(1);
     }
 
     /// Hide an instance for good (its tile was unloaded); `recycle_instance` reuses it.
@@ -169,6 +171,7 @@ impl Renderer {
         scene.bounds_known.truncate(meshes);
         cut(&mut scene.textures, textures);
         cut(&mut scene.materials, materials);
+        scene.resource_epoch = scene.resource_epoch.wrapping_add(1);
         // hidden (freed) instances may still name a cut mesh or material: slot 0 instead,
         // they are not drawn and whoever takes them over sets their own
         let (nm, nt) = (scene.meshes.len(), scene.materials.len());
@@ -201,6 +204,7 @@ impl Renderer {
         let m = scene.meshes.pop().unwrap();
         scene.meshes[into] = m;
         Self::mesh_slot_replaced(scene, into);
+        scene.resource_epoch = scene.resource_epoch.wrapping_add(1);
         into
     }
 
@@ -224,6 +228,7 @@ impl Renderer {
         }
         let m = scene.materials.pop().unwrap();
         scene.materials[into] = m;
+        scene.resource_epoch = scene.resource_epoch.wrapping_add(1);
         into
     }
 

@@ -853,6 +853,7 @@ impl Renderer {
         m.vertex_buf = pose;
         m.base_vertex = 0;
         m.vertex_offset = 0;
+        scene.resource_epoch = scene.resource_epoch.wrapping_add(1);
         true
     }
 

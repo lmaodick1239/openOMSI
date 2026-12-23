@@ -287,11 +287,14 @@ const TENT = array<f32, 36>(
 fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.clip.xy);
     let size = vec2<i32>(i32(p.params.z), i32(p.params.w));
-    let d0 = textureLoad(t_depth, px * ao_div(), 0);
-    if (d0 <= 0.0) {
+    let center = textureLoad(t_ao, px, 0);
+    let dist0 = center.g;
+    if (dist0 >= 50000.0) {
         return vec4<f32>(1.0, 60000.0, 0.0, 0.0);
     }
-    let dist0 = -lin(d0);
+    if (p.wide.y <= 0.0 && p.wide.z <= 0.0 && dist0 >= 200.0) {
+        return vec4<f32>(1.0, dist0, 0.0, 0.0);
+    }
     // Without bounced light (every pipeline but the Enhanced one, and the Enhanced with the
     // bounce off) the blur is the plain 4x4 one: as cheap and as it always was.
     // Reuse linear view depth from `t_ao.g` (written by `fs_ssao`) instead of 16 strided

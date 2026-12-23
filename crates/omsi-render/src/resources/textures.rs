@@ -1619,6 +1619,9 @@ impl Renderer {
             );
             n += 1;
         }
+        if n > 0 {
+            scene.resource_epoch = scene.resource_epoch.wrapping_add(1);
+        }
         n
     }
 }

@@ -222,6 +222,9 @@ pub struct Scene {
     pub serial: u64,
     /// Invalidates delayed mirror visibility when geometry or texture coverage changes.
     pub(crate) visibility_revision: std::sync::atomic::AtomicU64,
+    /// Bumped whenever an existing mesh or material slot's GPU buffers/bind group are
+    /// replaced in place, so cached render bundles can validate resources in O(1).
+    pub(crate) resource_epoch: u64,
     pub meshes: Vec<GpuMesh>,
     pub textures: Vec<GpuTexture>,
     /// Texture slot read by procedural rain films.

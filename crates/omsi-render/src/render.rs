@@ -1258,6 +1258,7 @@ impl Renderer {
         }
         let mut main_parts = self.encode_main_pass(
             &mut enc.picture,
+            enc.prepass.as_mut(),
             scene,
             &f,
             &plan,

@@ -46,9 +46,11 @@ impl Renderer {
 
     /// The main pass into `encoder`, the parts before its last one (when it is split) into
     /// encoders of their own, which are returned.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_main_pass(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
+        prepass_encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         f: &FrameCtx,
         plan: &DrawPlan,
@@ -145,7 +147,7 @@ impl Renderer {
                     &mask.vanilla_prefill
                 };
                 masked_bundles_owned = self.record_masked_bundles(scene, f, cut, masked_pipes, bg);
-                let pass_encoder = lead.as_mut().unwrap_or(&mut *encoder);
+                let pass_encoder = lead.as_mut().or(prepass_encoder).unwrap_or(&mut *encoder);
                 let mut pass = pass_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("pane depth"),
                     color_attachments: &[],
