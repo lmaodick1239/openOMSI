@@ -16,6 +16,7 @@ pub(super) fn prepass_items(
     visible: &[(usize, f32, bool)],
     deferred: bool,
     reach: f32,
+    player_origin: Option<[u64; 3]>,
     bands: &order::DepthBands,
 ) -> PrepassPlan {
     let mut items: Vec<DrawItem> = Vec::new();
@@ -24,7 +25,7 @@ pub(super) fn prepass_items(
     let mut pane_items: Vec<DrawItem> = Vec::new();
     let mut any_cut = false;
     let mut safe_items = None;
-    let first_panes = first_depth_panes(scene, visible);
+    let (first_panes, last_opaques) = ordered_pane_bounds(scene, visible);
     let any_ordered = !first_panes.is_empty();
     for &(i, z, _) in visible {
         let inst = &scene.instances[i];
@@ -34,10 +35,18 @@ pub(super) fn prepass_items(
             && z - Renderer::bounding_sphere(scene, inst).1 > reach;
         let phase = effective_render_phase(inst);
         let surface_phase = world_surface_phase(phase);
-        let mut cut = inst.ordered
-            && first_panes
-                .get(&origin_key(inst.origin))
-                .is_some_and(|&o| inst.draw_order > o);
+        let orig = inst.ordered.then(|| origin_key(inst.origin));
+        let mut cut = orig
+            .and_then(|k| first_panes.get(&k))
+            .is_some_and(|&o| inst.draw_order > o);
+        // The player's cab is drawn last of all (`cab_batches`), so any pane on it listed
+        // after its final opaque mesh (windscreen, side/door glass) can never occlude an
+        // opaque mesh anywhere in the frame and needs no entry in `pane_depth`.
+        let skip_late_player_pane = orig.is_some()
+            && orig == player_origin
+            && orig
+                .and_then(|k| last_opaques.get(&k))
+                .is_none_or(|&last| inst.draw_order > last);
         let cull = culls_back_faces(scene, inst);
         for (ri, (_, _, slot)) in scene.meshes[inst.mesh].ranges.iter().enumerate() {
             let mat_id = inst.materials.get(*slot as usize).copied().unwrap_or(0);
@@ -54,11 +63,19 @@ pub(super) fn prepass_items(
             // (0.2.46 left the whole model out: a bus with its glass listed early lost its
             // body from the depth that the ambient occlusion and the sun's glare read - no
             // contact shadow under it, the glare and the passengers through its roof.)
-            let writes_depth = blend_writes_depth(mat);
+            let slot_drawn = inst
+                .slot_alpha
+                .get(*slot as usize)
+                .is_none_or(|&a| a >= 1.0 / 512.0);
+            let writes_depth = slot_drawn && blend_writes_depth(mat);
             if inst.ordered && writes_depth {
                 cut = true;
             }
-            if any_ordered && writes_depth && (!surface_phase || inst.presurface) {
+            if any_ordered
+                && writes_depth
+                && !skip_late_player_pane
+                && (!surface_phase || inst.presurface)
+            {
                 let biased = instance_depth_bias(inst, mat) as u8;
                 pane_items.push(DrawItem {
                     pipe: cull as u8 + 2 * biased,
@@ -171,28 +188,55 @@ fn blend_writes_depth(mat: &Material) -> bool {
     mat.alpha == AlphaMode::Blend && (!mat.no_z_write || mat.writes_depth) && !mat.no_z_check
 }
 
-fn first_depth_panes(scene: &Scene, visible: &[(usize, f32, bool)]) -> HashMap<[u64; 3], u64> {
+fn ordered_pane_bounds(
+    scene: &Scene,
+    visible: &[(usize, f32, bool)],
+) -> (HashMap<[u64; 3], u64>, HashMap<[u64; 3], u64>) {
     let mut first: HashMap<[u64; 3], u64> = HashMap::new();
+    let mut last_opaque: HashMap<[u64; 3], u64> = HashMap::new();
     for &(i, _, _) in visible {
         let inst = &scene.instances[i];
         if !inst.ordered {
             continue;
         }
-        let pane = scene.meshes[inst.mesh].ranges.iter().any(|(_, _, slot)| {
-            inst.materials
-                .get(*slot as usize)
+        let mut has_pane = false;
+        let mut has_opaque = false;
+        for &(_, _, slot) in &scene.meshes[inst.mesh].ranges {
+            let Some(mat) = inst
+                .materials
+                .get(slot as usize)
                 .copied()
                 .and_then(|id| scene.materials.get(id))
-                .is_some_and(blend_writes_depth)
-        });
-        if pane {
-            first
-                .entry(origin_key(inst.origin))
-                .and_modify(|o| *o = (*o).min(inst.draw_order))
-                .or_insert(inst.draw_order);
+            else {
+                continue;
+            };
+            let slot_drawn = inst
+                .slot_alpha
+                .get(slot as usize)
+                .is_none_or(|&a| a >= 1.0 / 512.0);
+            if slot_drawn && blend_writes_depth(mat) {
+                has_pane = true;
+            } else if depth_prepass_kind(kind_of(mat.alpha), mat, inst.presurface) == Some(0) {
+                has_opaque = true;
+            }
+        }
+        if has_pane || has_opaque {
+            let key = origin_key(inst.origin);
+            if has_pane {
+                first
+                    .entry(key)
+                    .and_modify(|o| *o = (*o).min(inst.draw_order))
+                    .or_insert(inst.draw_order);
+            }
+            if has_opaque {
+                last_opaque
+                    .entry(key)
+                    .and_modify(|o| *o = (*o).max(inst.draw_order))
+                    .or_insert(inst.draw_order);
+            }
         }
     }
-    first
+    (first, last_opaque)
 }
 
 // Until the first excluded draw, the safe subset is identical to the full list.

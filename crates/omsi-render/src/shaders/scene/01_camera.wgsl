@@ -116,34 +116,34 @@ fn near_player_vehicle(world: vec3<f32>) -> f32 {
 // door panes nearly opaque - outside the bus there was nothing of the kind. The box is the
 // one `inside_vehicle` uses; the part of the ray inside it is taken off the fogged distance.
 fn fog_distance(world: vec3<f32>) -> f32 {
-    let full = distance(world, camera.cam_pos.xyz);
-    if (camera.inside_c.w < 0.5) {
-        return full;
+    if (camera.fog.w <= 0.0) {
+        return 0.0;
     }
-    let sh = camera.inside_a.w;
-    let ch = camera.inside_b.x;
+    let dv = world - camera.cam_pos.xyz;
+    let full2 = dot(dv, dv);
+    if (camera.inside_c.w < 0.5) {
+        return sqrt(full2);
+    }
     let to_local = fn_box_local(camera.cam_pos.xyz);
     let p1 = fn_box_local(world);
-    let d = p1 - to_local;
     let h = camera.inside_b.yzw;
-    // slab test of the segment against the box (x, y the plan, z height)
-    var t0 = 0.0;
-    var t1 = 1.0;
-    for (var k = 0; k < 3; k = k + 1) {
-        let o = to_local[k];
-        let dk = d[k];
-        let hk = h[k];
-        if (abs(dk) < 1e-6) {
-            if (abs(o) > hk) {
-                return full;
-            }
-        } else {
-            let a = (-hk - o) / dk;
-            let b = (hk - o) / dk;
-            t0 = max(t0, min(a, b));
-            t1 = min(t1, max(a, b));
-        }
+    // Fast path for cab fragments when both eye and point are inside the player's vehicle box.
+    if (all(abs(to_local) <= h) && all(abs(p1) <= h)) {
+        return 0.0;
     }
+    let full = sqrt(full2);
+    let d = p1 - to_local;
+    let tiny = abs(d) < vec3<f32>(1e-6);
+    if (any(tiny & (abs(to_local) > h))) {
+        return full;
+    }
+    let inv_d = vec3<f32>(1.0) / select(d, vec3<f32>(1.0), tiny);
+    let a = (-h - to_local) * inv_d;
+    let b = (h - to_local) * inv_d;
+    let tmin = select(min(a, b), vec3<f32>(0.0), tiny);
+    let tmax = select(max(a, b), vec3<f32>(1.0), tiny);
+    let t0 = max(0.0, max(tmin.x, max(tmin.y, tmin.z)));
+    let t1 = min(1.0, min(tmax.x, min(tmax.y, tmax.z)));
     if (t1 <= t0) {
         return full;
     }

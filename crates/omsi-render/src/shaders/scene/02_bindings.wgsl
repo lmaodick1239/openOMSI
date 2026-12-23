@@ -224,39 +224,44 @@ fn ao_at(frag: vec2<f32>, world: vec3<f32>) -> f32 {
 
 fn ao_upsampled(frag: vec2<f32>, world: vec3<f32>) -> f32 {
     let z = dot(world, vec3<f32>(camera.view_proj[0].w, camera.view_proj[1].w, camera.view_proj[2].w)) + camera.view_proj[3].w;
-    if (z >= 450.0) {
+    let ao_far = select(200.0, 450.0, camera.post.x > 0.5);
+    if (z >= ao_far) {
         return 1.0;
     }
-    let size = vec2<i32>(textureDimensions(t_ao));
+    let max_c = vec2<i32>(textureDimensions(t_ao)) - vec2<i32>(1);
     let f = frag / ao_divisor() - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(f));
-    let fr = f - floor(f);
+    let fl = floor(f);
+    let base = vec2<i32>(fl);
+    let fr = f - fl;
+    let c0 = clamp(base, vec2<i32>(0), max_c);
+    let c1 = clamp(base + vec2<i32>(1), vec2<i32>(0), max_c);
+    let s00 = textureLoad(t_ao, c0, 0).rg;
+    let s10 = textureLoad(t_ao, vec2<i32>(c1.x, c0.y), 0).rg;
+    let s01 = textureLoad(t_ao, vec2<i32>(c0.x, c1.y), 0).rg;
+    let s11 = textureLoad(t_ao, c1, 0).rg;
     let tol = 0.04 + 0.015 * z;
-    var sum = 0.0;
-    var wsum = 0.0;
-    var best = 1.0;
-    var best_d = 1e9;
-    for (var j = 0; j < 2; j = j + 1) {
-        for (var i = 0; i < 2; i = i + 1) {
-            let c = clamp(base + vec2<i32>(i, j), vec2<i32>(0), size - vec2<i32>(1));
-            let s = textureLoad(t_ao, c, 0);
-            let bw = select(1.0 - fr.x, fr.x, i == 1) * select(1.0 - fr.y, fr.y, j == 1);
-            let dz = abs(s.g - z);
-            let w = bw * (1.0 - smoothstep(0.0, tol, dz)) + 1e-4 * bw;
-            sum = sum + s.r * w;
-            wsum = wsum + w;
-            if (dz < best_d) {
-                best_d = dz;
-                best = s.r;
-            }
-        }
-    }
+    let dz = abs(vec4<f32>(s00.y, s10.y, s01.y, s11.y) - vec4<f32>(z));
+    let min_d = min(min(dz.x, dz.y), min(dz.z, dz.w));
     // no AO sample at this surface's depth: the surface is not in the depth prepass (a
     // door or panel drawn in front of what the AO saw) - the AO behind it must not show
-    if (best_d > tol * 1.5) {
+    if (min_d > tol * 1.5) {
         return 1.0;
     }
-    return select(best, sum / wsum, wsum > 0.02);
+    let fx = vec2<f32>(1.0 - fr.x, fr.x);
+    let fy = vec2<f32>(1.0 - fr.y, fr.y);
+    let bw = vec4<f32>(fx.x * fy.x, fx.y * fy.x, fx.x * fy.y, fx.y * fy.y);
+    let w = bw * (vec4<f32>(1.0) - smoothstep(vec4<f32>(0.0), vec4<f32>(tol), dz)) + 1e-4 * bw;
+    let ao4 = vec4<f32>(s00.x, s10.x, s01.x, s11.x);
+    let wsum = dot(w, vec4<f32>(1.0));
+    if (wsum > 0.02) {
+        return dot(ao4, w) / wsum;
+    }
+    var best = s00.x;
+    var best_d = dz.x;
+    if (dz.y < best_d) { best_d = dz.y; best = s10.x; }
+    if (dz.z < best_d) { best_d = dz.z; best = s01.x; }
+    if (dz.w < best_d) { best = s11.x; }
+    return best;
 }
 // the tile light maps (`.map.LM.bmp`) of the 5x5 tiles around the camera, north up, and where
 // they lie: x, y the south-west corner (render-origin relative), z the side, w 1 when set

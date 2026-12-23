@@ -46,8 +46,9 @@ pub struct VehicleRender {
     /// The renderer's slots for the vehicle's `[interiorlight]` lamps (first, count), taken
     /// the first time the vehicle is synced (see `sync_interior_lamps`).
     pub interior_lamps: std::cell::Cell<Option<(u32, u32)>>,
-    /// The runs of lamp slots and which of the vehicle's lamps each holds.
-    pub interior_blocks: std::cell::OnceCell<Vec<(u32, Vec<usize>)>>,
+    /// The runs of lamp slots, which of the vehicle's lamps each holds, the mesh indices
+    /// lit by that block, and its active state (0 = uninit, 1 = off, 2 = on).
+    pub interior_blocks: std::cell::OnceCell<Vec<(u32, Vec<usize>, Vec<usize>, std::cell::Cell<u8>)>>,
     pub own_set: Option<VehicleSet>,
 }
 

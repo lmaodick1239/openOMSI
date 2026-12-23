@@ -425,9 +425,14 @@ impl Renderer {
         let depth_bands = std::sync::OnceLock::new();
         let bands = || depth_bands.get_or_init(|| order::DepthBands::new(scene, visible));
         let reach = f.prepass_reach;
+        let player_origin = f
+            .lighting
+            .inside
+            .filter(|v| point_in_vehicle_box(f.camera.position, v))
+            .map(|v| origin_key(v.0));
         let prepass_job = || {
             let depth = bands();
-            prepass_items(pool, scene, visible, deferred, reach, depth)
+            prepass_items(pool, scene, visible, deferred, reach, player_origin, depth)
         };
         // The main pass follows the authored world phases. Each phase keeps its
         // opaque/cutout draws followed by its blended draws, far to near. Transparent
@@ -1645,13 +1650,13 @@ mod tests {
             renderer.add_instance(&mut scene, mesh, DVec3::ZERO, Mat4::IDENTITY, vec![body]);
         let visible = [(first, 1.0, false), (later, 1.0, false)];
         let bands = super::order::DepthBands::new(&scene, &visible);
-        let (_, _, _, _, masked) = prepass_items(None, &scene, &visible, false, 1e9, &bands);
+        let (_, _, _, _, masked) = prepass_items(None, &scene, &visible, false, 1e9, None, &bands);
         assert!(masked.is_none());
         for i in [first, later] {
             renderer.set_ordered(&mut scene, i, true);
         }
         let bands = super::order::DepthBands::new(&scene, &visible);
-        let plan = prepass_items(None, &scene, &visible, false, 1e9, &bands);
+        let plan = prepass_items(None, &scene, &visible, false, 1e9, None, &bands);
         let (_, all, prefill, _, masked) = plan;
         let (panes, cut) = masked.expect("masked prefill");
         assert_eq!(
@@ -1729,8 +1734,8 @@ mod tests {
         );
         let bands = super::order::DepthBands::new(&scene, &visible);
         assert!(
-            prepass_items(None, &scene, &visible, true, 1e9, &bands)
-                == prepass_items(Some(&pool), &scene, &visible, true, 1e9, &bands)
+            prepass_items(None, &scene, &visible, true, 1e9, None, &bands)
+                == prepass_items(Some(&pool), &scene, &visible, true, 1e9, None, &bands)
         );
     }
 }

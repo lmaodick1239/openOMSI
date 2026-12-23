@@ -730,7 +730,19 @@ impl Renderer {
             light_view_proj: sh.light_view_proj.to_cols_array_2d(),
             light_view_proj_far: sh.light_view_proj_far.to_cols_array_2d(),
             shadow: [
-                if shadows { 1.0 } else { 0.0 },
+                if shadows {
+                    if !f.with_overlays
+                        && f.projection.is_none()
+                        && f.exclude_texture.is_some()
+                        && f.width.max(f.height) <= 256
+                    {
+                        2.0
+                    } else {
+                        1.0
+                    }
+                } else {
+                    0.0
+                },
                 1.0 / self.options.shadow_size as f32,
                 SHADOW_RANGE,
                 lighting.wetness.clamp(0.0, 1.0),

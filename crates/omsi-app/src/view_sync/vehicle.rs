@@ -468,7 +468,7 @@ pub(crate) fn sync_interior_lamps(
         return;
     }
     let blocks = render.interior_blocks.get_or_init(|| {
-        let mut blocks: Vec<(u32, Vec<usize>)> = Vec::new();
+        let mut blocks: Vec<(u32, Vec<usize>, Vec<usize>, std::cell::Cell<u8>)> = Vec::new();
         let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
         for (i, _) in render.instances.iter().enumerate() {
             let Some(vm) = ty.meshes.get(i) else { continue };
@@ -509,21 +509,25 @@ pub(crate) fn sync_interior_lamps(
         render.interior_lamps.set(Some((first, total)));
         let mut at = first;
         for d in distinct {
-            blocks.push((at, d.clone()));
-            at += d.len() as u32;
-        }
-        for (i, set) in &sets {
-            if let Some(b) = blocks.iter().find(|b| &b.1 == set) {
-                renderer.set_interior_lamps(scene, render.instances[*i], b.0, set.len() as u32);
-            }
+            let meshes: Vec<usize> = sets
+                .iter()
+                .filter_map(|(i, set)| (*set == d).then_some(*i))
+                .collect();
+            blocks.push((at, d, meshes, std::cell::Cell::new(0)));
+            at += blocks.last().unwrap().1.len() as u32;
         }
         blocks
     });
-    for (first, set) in blocks {
+    for (first, set, meshes, state) in blocks {
+        let any_on = set.iter().any(|&li| on(li));
+        let prev = state.get();
+        if !any_on && prev == 1 {
+            continue;
+        }
         for (k, &li) in set.iter().enumerate() {
             let il = &ty.model.interior_lights[li];
             // on or off (`interior_lamp_on`)
-            let on = on(li);
+            let lit = any_on && on(li);
             let at = rotation.transform_vector3(glam::Vec3::from(il.pos));
             renderer.set_interior_light(
                 scene,
@@ -540,10 +544,22 @@ pub(crate) fn sync_interior_lamps(
                         il.color[1] / 255.0,
                         il.color[2] / 255.0,
                     ],
-                    intensity: if on { 1.0 } else { 0.0 },
+                    intensity: if lit { 1.0 } else { 0.0 },
                     ..Default::default()
                 },
             );
+        }
+        let next = if any_on { 2 } else { 1 };
+        if prev != next {
+            state.set(next);
+            let (slot_first, slot_count) = if any_on {
+                (*first, set.len() as u32)
+            } else {
+                (0, 0)
+            };
+            for &mi in meshes {
+                renderer.set_interior_lamps(scene, render.instances[mi], slot_first, slot_count);
+            }
         }
     }
 }

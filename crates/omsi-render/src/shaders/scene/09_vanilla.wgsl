@@ -298,7 +298,11 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         // at 2 of 255 instead of 8.)
         let terrain_night = classic && terrain_map;
         if (classic) {
-            var v = clamp(material.emissive.rgb + mat_light + material.color.rgb * interior_lamps(in.world, n, in.params2.z), vec3<f32>(0.0), vec3<f32>(1.0));
+            var il = vec3<f32>(0.0);
+            if (in.params2.z > 0.0) {
+                il = material.color.rgb * interior_lamps(in.world, n, in.params2.z);
+            }
+            var v = clamp(material.emissive.rgb + mat_light + il, vec3<f32>(0.0), vec3<f32>(1.0));
             if (light_mapped) {
                 let lm = srgb_encode(textureSampleBias(t_light, s_diffuse, buv, camera.lod.x).rgb) * clamp(in.params2.x, 0.0, 1.0);
                 v = v + lm * (vec3<f32>(1.0) - v);
@@ -332,7 +336,11 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
             // saloon lamps lit a cabin twice over, flat white where the map was full; and the
             // material's colour took the map down with it.)
             let lm = srgb_encode(textureSampleBias(t_light, s_diffuse, buv, camera.lod.x).rgb) * clamp(in.params2.x, 0.0, 1.0);
-            let v = clamp(material.emissive.rgb + mat_light + material.color.rgb * interior_lamps(in.world, n, in.params2.z), vec3<f32>(0.0), vec3<f32>(1.0));
+            var il = vec3<f32>(0.0);
+            if (in.params2.z > 0.0) {
+                il = material.color.rgb * interior_lamps(in.world, n, in.params2.z);
+            }
+            let v = clamp(material.emissive.rgb + mat_light + il, vec3<f32>(0.0), vec3<f32>(1.0));
             lit = srgb_decode(srgb_encode(albedo) * (v + lm * (vec3<f32>(1.0) - v)));
         }
         // the D3D material's own highlight (specular colour and power of the o3d file or a
@@ -385,7 +393,7 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         // (the road dirt takes the shine off it as off the D3D highlight: `dirt_shine`)
         lit = lit + plain_pbr_specular(in, n, geo_n, v_eye, f0, pbr_rough, pbr_nv, shadow, ao, map_lamps) * dirt_shine;
     }
-    if (material.params2.y > 0.0 && !pbr_lit) {
+    if (material.params2.y > 0.0 && !pbr_lit && (camera.cam_pos.w > 0.0 || (mode < 1.5 && camera.shadow.w > 0.0))) {
         // [matl_envmap]: sphere map reflection, masked by the diffuse alpha like the original
         var env_uv = in.env_uv;
         if (material.bump.y > 0.5) {
@@ -409,47 +417,20 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
             let sheen = wet * min(material.params2.y, 1.0) * (0.05 + 0.22 * pow(1.0 - facing, 5.0));
             lit = mix(lit, camera.sky_color.rgb * env_light, sheen);
         }
-        // Omsi.exe's environment stage (0x7fd6c4 at 0x7ff626, fixed function), for paint
-        // and glass alike: the sphere map's colour as it is, over what the stages before
-        // made of the lit texture - D3DTOP_LERP by the texture factor when the material has
-        // neither a [matl_transmap] nor a [matl_envmap_mask], D3DTOP_BLENDCURRENTALPHA when
-        // it has one - and the alpha left as the stages before made it (ALPHAARG1 CURRENT,
-        // SELECTARG1, 0x7ff98a): a clear pane shows its reflection as faintly as it shows
-        // itself. (A glass path of our own - a quarter reflection at least, a Fresnel rim
-        // and the pane made opaque where it reflected - mirrored the street in every
-        // window far more than the original does.) The factor is [matl_envmap]'s times
-        // the ambient light plus `g` (the light the vehicle stands in: the lamps of the
-        // tile's light map and the sky), each at most 1, packed into a D3DCOLOR without
-        // saturation (0x7ff8ed: a factor over 1 spills its bits into the next channel, as
-        // there). The alpha it blends by is the mask's, or the diffuse texture's times `g`
-        // (0x7feacc, 0x7ff092) - never the diffuse alpha of a material without one of
-        // them: taken as a reflection mask, a body whose texture carries an alpha channel
-        // for other purposes was mirrored (dark) where that alpha was high.
-        // `g` (0x861ca0, set per vehicle at 0x7d8735): the mean of the light the tile's
-        // light map throws on it plus the day's light A (weather +0xac = the mean of
-        // lightcolor A, 0x75333f - by it the stars fade), at most 1
-        let g = clamp(dot(lamp_light, vec3<f32>(1.0 / 3.0)) + dot(camera.sun_color.rgb, vec3<f32>(1.0 / 3.0)), 0.0, 1.0);
-        var kk = vec3<f32>(0.0);
-        if (has_transmap_declared() || has_env_mask()) {
-            let a = select(diffuse_a, textureSampleBias(t_envmask, s_diffuse, duv, camera.lod.x).a, has_env_mask());
-            kk = vec3<f32>(a * g);
-        } else {
-            kk = omsi_texture_factor(material.params2.y, camera.ambient.rgb + vec3<f32>(g));
-        }
-        // The lerp is made on the encoded values, as the stage makes it, like the texture x
-        // light product above: made on linear ones it showed the reflection about twice as
-        // bright over a dark surface - since the nights got dark (#300) the instrument glass
-        // of the MAN NL/NG (Fenster.tga, factor 0.5, the sky at the sphere map's bottom) lay
-        // milky white over the unlit gauges. (Vanilla+ as well: its linear lerp laid the
-        // sphere map as a grey sheen over every dark window band and chassis, #780.)
-        // The sphere map's colour as it is, as the stage takes it: the night already weakens
-        // the reflection through the factor (`kk`, the ambient light and `g`). Darkened once
-        // more by that light, as a photograph lit by the night, the reflection went twice
-        // and the paint and the windows lost their shine at dusk and by night, which they
-        // keep in OMSI (#2284).
-        let k_env = kk * camera.cam_pos.w * dirt_shine;
-        if (any(k_env > vec3<f32>(0.0))) {
-            lit = srgb_decode(mix(srgb_encode(lit), srgb_encode(env.rgb), k_env));
+        if (camera.cam_pos.w > 0.0) {
+            let g = clamp(dot(lamp_light, vec3<f32>(1.0 / 3.0)) + dot(camera.sun_color.rgb, vec3<f32>(1.0 / 3.0)), 0.0, 1.0);
+            var kk = vec3<f32>(0.0);
+            if (has_env_mask()) {
+                kk = vec3<f32>(textureSampleBias(t_envmask, s_diffuse, duv, camera.lod.x).a * g);
+            } else if (has_transmap_declared()) {
+                kk = vec3<f32>(diffuse_a * g);
+            } else {
+                kk = omsi_texture_factor(material.params2.y, camera.ambient.rgb + vec3<f32>(g));
+            }
+            let k_env = kk * camera.cam_pos.w * dirt_shine;
+            if (any(k_env > vec3<f32>(0.0))) {
+                lit = srgb_decode(mix(srgb_encode(lit), srgb_encode(env.rgb), k_env));
+            }
         }
     }
     if (dirt.a > 0.0 && dirt_wet > 0.0 && !dirt_pane) {
@@ -511,13 +492,18 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
             lit = mix(lit, lit * 0.6 + white * 0.12, rs.y * snow_ok);
         }
     }
-    let f = 1.0 - exp(-fog_distance(in.world) * camera.fog.w);
-    *puddle_weight *= 1.0 - clamp(f, 0.0, 1.0);
-    var rgb = mix(lit, camera.fog.xyz, clamp(f, 0.0, 1.0));
-    if (classic) {
-        // D3D's fixed-function fog blends the encoded vertex fog colour too.
-        // Treating that colour as linear raised a mid-grey fog from 128 to 188.
-        rgb = srgb_decode(mix(srgb_encode(lit), camera.fog.xyz, clamp(f, 0.0, 1.0)));
+    let fd = fog_distance(in.world);
+    var rgb = lit;
+    if (fd > 0.0) {
+        let f = clamp(1.0 - exp(-fd * camera.fog.w), 0.0, 1.0);
+        *puddle_weight *= 1.0 - f;
+        if (classic) {
+            // D3D's fixed-function fog blends the encoded vertex fog colour too.
+            // Treating that colour as linear raised a mid-grey fog from 128 to 188.
+            rgb = srgb_decode(mix(srgb_encode(lit), camera.fog.xyz, f));
+        } else {
+            rgb = mix(lit, camera.fog.xyz, f);
+        }
     }
     if (camera.flags.z > 0.0) {
         // Never taken: flags.z (the old enhanced look's aerial perspective) is always 0
