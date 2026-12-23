@@ -189,8 +189,11 @@ fn bounce_at(frag: vec2<f32>, world: vec3<f32>) -> vec3<f32> {
     if (camera.clouds.w > 1.5) {
         return vec3<f32>(0.0);
     }
+    let z = dot(world, vec3<f32>(camera.view_proj[0].w, camera.view_proj[1].w, camera.view_proj[2].w)) + camera.view_proj[3].w;
+    if (z >= 450.0) {
+        return vec3<f32>(0.0);
+    }
     let size = vec2<i32>(textureDimensions(t_ao));
-    let z = (camera.view_proj * vec4<f32>(world, 1.0)).w;
     let base = vec2<i32>(floor(frag / ao_divisor() - vec2<f32>(0.5)));
     var best = vec4<f32>(0.0);
     var best_d = 1e9;
@@ -220,8 +223,11 @@ fn ao_at(frag: vec2<f32>, world: vec3<f32>) -> f32 {
 }
 
 fn ao_upsampled(frag: vec2<f32>, world: vec3<f32>) -> f32 {
+    let z = dot(world, vec3<f32>(camera.view_proj[0].w, camera.view_proj[1].w, camera.view_proj[2].w)) + camera.view_proj[3].w;
+    if (z >= 450.0) {
+        return 1.0;
+    }
     let size = vec2<i32>(textureDimensions(t_ao));
-    let z = (camera.view_proj * vec4<f32>(world, 1.0)).w;
     let f = frag / ao_divisor() - vec2<f32>(0.5);
     let base = vec2<i32>(floor(f));
     let fr = f - floor(f);

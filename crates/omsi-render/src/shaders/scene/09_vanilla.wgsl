@@ -64,9 +64,12 @@ fn fs_vanilla_reflections(packed: SceneInput) -> EnhancedOut {
 }
 
 fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) -> vec4<f32> {
-    // (the pane's water, read once for the uses below)
-    let film_water = window_wetness(in);
-    if (FILM || (RICH && material.emissive.w > 1.5)) {
+    // (the pane's water, read once for the uses below; opaque pipelines never shade glass films)
+    let film_water = select(window_wetness(in), 1.0, OPAQUE_SCENE);
+    if (FILM || (GLASS && RICH && material.emissive.w > 1.5)) {
+        if (!FILM && !WEATHER_GLASS) {
+            return vec4<f32>(0.0);
+        }
         // a pane's film of water: drops, not the sliding texture (`glass_film_classic`)
         return glass_film_classic(in, film_water);
     }
@@ -92,7 +95,7 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     }
     var tex = diffuse_border(textureSampleBias(t_diffuse, s_diffuse, duv, camera.lod.x + road_mip_bias(in.params2.w, material.extra.x > 0.5)), duv);
     let diffuse_alpha = tex.a;
-    if (RICH && is_snow_pane()) {
+    if (GLASS && RICH && WEATHER_GLASS && is_snow_pane()) {
         // (as the enhanced picture lays it, `glass_snow_with`: no cabin air here, so no
         // defroster, and the height on the glass by the bus's level frame)
         let fz = clamp((in.world.z - camera.inside_a.z - camera.inside_c.z) / max(camera.inside_b.w, 0.1), -1.0, 1.0);
@@ -130,8 +133,10 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         let nuv = select(buv, vec2<f32>(in.uv.x, 1.0 - in.uv.y), material.extra.x > 0.5);
         night_sample = sample_nightmap(nuv);
     }
-    tex.a = night_coverage(tex.a, night_sample.a) * tree_card_fade(in.world);
-    let mode = material.params.x;
+    if (!OPAQUE_SCENE) {
+        tex.a = night_coverage(tex.a, night_sample.a) * tree_card_fade(in.world);
+    }
+    let mode = select(material.params.x, 0.0, OPAQUE_SCENE);
     // Zero final alpha contributes nothing: skip lighting (as Enhanced). Water
     // (ambient.w > 1.5) and pane films (emissive.w > 0.5) can raise alpha later.
     if (TERRAIN_PAINT && material.ambient.w <= 1.5 && material.emissive.w <= 0.5) {
@@ -215,7 +220,7 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     // it covers unless it is wet, and a pane dirtied loses its view through it (not on a
     // `[matl_nodirt]` slot: bit 32)
     var dirt = vec4<f32>(0.0);
-    let dirt_pane = mode > 1.5 && material.emissive.w > 0.5 && material.flags.x < 0.5;
+    let dirt_pane = GLASS && mode > 1.5 && material.emissive.w > 0.5 && material.flags.x < 0.5;
     dirt_wet = 0.0;
     if (DIRT && enh.dirt_n.x > 0.5 && in.params2.w < -500.0 && material.extra.x < 0.5 && (u32(material.params2.w + 0.5) & 32u) == 0u) {
         dirt = road_dirt_of(in.world, n, dirt_pane, DIRT_CLASSIC);
@@ -521,6 +526,9 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     if (!all_finite(rgb)) {
         rgb = finite_or(albedo * material.color.rgb * diffuse, albedo);
     }
+    if (OPAQUE_SCENE) {
+        return vec4<f32>(rgb, 1.0);
+    }
     var a = tex.a * material.color.a;
     if (mode < 0.5) {
         a = 1.0;
@@ -528,13 +536,13 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     if (dirt_pane) {
         a = mix(a, 1.0, dirt.a * 0.85);
     }
-    if (!RICH || !is_snow_pane()) {
+    if (!GLASS || !RICH || !WEATHER_GLASS || !is_snow_pane()) {
         a = a * clamp(film_water, 0.0, 1.0);
     }
     if (mode > 1.5 && min(material.emissive.r, min(material.emissive.g, material.emissive.b)) > 0.99 && material.emissive.w < 1.5) {
         a = encoded_blend_alpha(rgb, a, light);
     }
-    if (RICH && material.emissive.w > 0.5 && material.emissive.w < 1.5) {
+    if (GLASS && RICH && WEATHER_GLASS && material.emissive.w > 0.5 && material.emissive.w < 1.5) {
         // a pane in the rain without a film of its own (`pane_rain`): the traffic's windows
         let g = pane_rain(in.world, in.local, in.normal);
         if (g.cover > 0.001 || g.veil > 0.001 || g.mist > 0.001) {

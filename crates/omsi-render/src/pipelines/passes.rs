@@ -81,7 +81,11 @@ fn plain_variants() -> bool {
 /// them too since the bodies' drops moved behind `DIRT`).
 fn own_shader(i: usize, plain: bool, scene: &str) -> bool {
     (SceneBase::compiled_at(i, plain)
-        || (plain && scene.starts_with("fs_enhanced") && dry_glass_slot(i as u8)))
+        || (plain
+            && (scene.starts_with("fs_enhanced")
+                || scene == "fs_main"
+                || scene == "fs_vanilla_reflections")
+            && dry_glass_slot(i as u8)))
         && !(cfg!(target_vendor = "apple")
             && scene.starts_with("fs_enhanced")
             && i & PIPE_PLAIN as usize != 0

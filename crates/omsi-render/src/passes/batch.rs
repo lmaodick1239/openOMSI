@@ -279,6 +279,7 @@ fn blended_items(
     keyed: Vec<(u8, f32, usize)>,
     exclude_texture: Option<TextureId>,
     frost_on: bool,
+    skip_dry_films: bool,
     dirt_on: bool,
     classic: bool,
     items: &mut Vec<DrawItem>,
@@ -331,6 +332,16 @@ fn blended_items(
             // the shadow), so it is drawn with the surfaces' depth bias instead: on
             // top of its base, behind whatever really stands in front of it.
             let no_write = (mat.no_z_write && !mat.writes_depth) || mat.no_z_check;
+            // On a completely dry, frost-free, snow-free day with no active wiper film,
+            // non-depth-writing rain-film panes (`emissive[3] > 1.5`) shade to `vec4(0.0)`
+            // across the entire windscreen; skip rasterizing them altogether.
+            if skip_dry_films
+                && no_write
+                && mat.alpha == AlphaMode::Blend
+                && mat.uniform.emissive[3] > 1.5
+            {
+                continue;
+            }
             let kind = if mat.alpha != AlphaMode::Blend && !mat.no_z_check {
                 // (a model drawn in order: its opaque and cut-out slots too)
                 kind_of(mat.alpha)
@@ -389,7 +400,16 @@ impl Renderer {
         // Vanilla/Vanilla+ shaders have no body rain drops, so clean vehicles use the lean !DIRT pipe)
         let dirt_on = self.vehicle_dirt.list.borrow().iter().any(|v| v.any())
             || (f.enhanced && f.lighting.wetness > 0.0);
-        let dry = f.enhanced && panes_dry(f.lighting.wetness, f.lighting.condensation);
+        let panes_completely_dry = !f.glass_on
+            && panes_dry(f.lighting.wetness, f.lighting.condensation)
+            && f.lighting.glass_frost <= 0.001
+            && f.lighting.snow <= 0.001
+            && f.lighting.snowfall <= 0.001;
+        let dry = if f.enhanced {
+            panes_dry(f.lighting.wetness, f.lighting.condensation)
+        } else {
+            panes_completely_dry
+        };
         let mut items: Vec<DrawItem> = Vec::new();
         let has_presurface = visible
             .iter()
@@ -528,6 +548,7 @@ impl Renderer {
                     keyed,
                     exclude_texture,
                     f.with_overlays && f.lighting.glass_frost > 0.001,
+                    panes_completely_dry,
                     dirt_on,
                     classic,
                     &mut items,

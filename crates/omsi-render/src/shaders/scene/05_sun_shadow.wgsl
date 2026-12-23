@@ -71,6 +71,10 @@ fn shadow_tent_weights(t0: vec2<f32>, p: vec2<f32>, inv_r: f32) -> vec4<f32> {
     return vec4<f32>(w0.x * w1.y, w1.x * w1.y, w1.x * w0.y, w0.x * w0.y);
 }
 
+fn shadow_gather_near(a: vec2<f32>, zr: f32, dims: vec2<f32>) -> vec4<f32> {
+    return textureGatherCompare(t_shadow, s_shadow, a, zr);
+}
+
 fn shadow_tent_near(uv: vec2<f32>, size: f32, origin: vec2<f32>, z: f32, slope: vec2<f32>, widen: f32, bias: f32) -> f32 {
     let dims = vec2<f32>(2.0, 1.0) * shadow_map_size();
     let inv_dims = vec2<f32>(1.0) / dims;
@@ -92,10 +96,10 @@ fn shadow_tent_near(uv: vec2<f32>, size: f32, origin: vec2<f32>, z: f32, slope: 
     let dz_base = z0 + dot(slope_texel, d0 + vec2<f32>(0.5));
     let dzx = slope_texel.x * step2;
     let dzy = slope_texel.y * step2;
-    let g00 = textureGatherCompare(t_shadow, s_shadow, a00, dz_base);
-    let g10 = textureGatherCompare(t_shadow, s_shadow, a00 + vec2<f32>(dstep.x, 0.0), dz_base + dzx);
-    let g01 = textureGatherCompare(t_shadow, s_shadow, a00 + vec2<f32>(0.0, dstep.y), dz_base + dzy);
-    let g11 = textureGatherCompare(t_shadow, s_shadow, a00 + dstep, dz_base + dzx + dzy);
+    let g00 = shadow_gather_near(a00, dz_base, dims);
+    let g10 = shadow_gather_near(a00 + vec2<f32>(dstep.x, 0.0), dz_base + dzx, dims);
+    let g01 = shadow_gather_near(a00 + vec2<f32>(0.0, dstep.y), dz_base + dzy, dims);
+    let g11 = shadow_gather_near(a00 + dstep, dz_base + dzx + dzy, dims);
     let sum = dot(g00, vec4<f32>(wx0.x * wy0.y, wx0.y * wy0.y, wx0.y * wy0.x, wx0.x * wy0.x))
         + dot(g10, vec4<f32>(wx1.x * wy0.y, wx1.y * wy0.y, wx1.y * wy0.x, wx1.x * wy0.x))
         + dot(g01, vec4<f32>(wx0.x * wy1.y, wx0.y * wy1.y, wx0.y * wy1.x, wx0.x * wy1.x))

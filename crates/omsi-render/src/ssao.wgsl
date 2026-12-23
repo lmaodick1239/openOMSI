@@ -41,15 +41,19 @@ fn ao_div() -> i32 {
     return max(2, i32(p.shift.z));
 }
 
+// view-space position from a half-res AO pixel and its raw depth value (reversed Z)
+fn view_pos_at(c: vec2<i32>, d: f32) -> vec3<f32> {
+    let z = lin(d);
+    let ndc = vec2<f32>((f32(c.x) + 0.5) / p.params.z * 2.0 - 1.0, 1.0 - (f32(c.y) + 0.5) / p.params.w * 2.0);
+    return vec3<f32>((ndc.x + p.shift.x) * -z * p.inv_proj[0][0], (ndc.y + p.shift.y) * -z * p.inv_proj[1][1], z);
+}
+
 // view-space position of a pixel (reversed Z: the depth is 0 at the far plane)
-fn view_pos(px: vec2<i32>) -> vec3<f32> {
-    let size = vec2<i32>(i32(p.params.z), i32(p.params.w));
+fn view_pos(px: vec2<i32>, size: vec2<i32>, div: i32) -> vec3<f32> {
     let c = clamp(px, vec2<i32>(0), size - vec2<i32>(1));
     // the depth prepass stays full size
-    let d = textureLoad(t_depth, c * ao_div(), 0);
-    let ndc = vec2<f32>((f32(c.x) + 0.5) / p.params.z * 2.0 - 1.0, 1.0 - (f32(c.y) + 0.5) / p.params.w * 2.0);
-    let h = p.inv_proj * vec4<f32>(ndc, d, 1.0);
-    return h.xyz / h.w;
+    let d = textureLoad(t_depth, c * div, 0);
+    return view_pos_at(c, d);
 }
 
 // view-space depth (negative, metres) of a raw depth value
@@ -97,58 +101,76 @@ fn bounce_unpack(t: vec4<f32>) -> vec3<f32> {
 @fragment
 fn fs_ssao(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.clip.xy);
-    let d0 = textureLoad(t_depth, px * ao_div(), 0);
+    let div = ao_div();
+    let d0 = textureLoad(t_depth, px * div, 0);
     if (d0 <= 0.0) {
         return vec4<f32>(1.0, 60000.0, 0.0, 0.0); // sky
     }
-    let pos = view_pos(px);
+    let size = vec2<i32>(i32(p.params.z), i32(p.params.w));
+    let pos = view_pos_at(clamp(px, vec2<i32>(0), size - vec2<i32>(1)), d0);
+    let dist = -pos.z;
+    // Without wide AO, occlusion fades linearly to 1.0 by 200 m (see mix below); skip all taps.
+    if (p.wide.y <= 0.0 && dist >= 200.0) {
+        return vec4<f32>(1.0, dist, 0.0, 0.0);
+    }
     // the normal from the depth neighbourhood (the smaller step of each pair, so an edge
     // between two objects does not bend it)
-    let dx1 = view_pos(px + vec2<i32>(1, 0)) - pos;
-    let dx2 = pos - view_pos(px - vec2<i32>(1, 0));
-    let dy1 = view_pos(px + vec2<i32>(0, 1)) - pos;
-    let dy2 = pos - view_pos(px - vec2<i32>(0, 1));
-    let dx = select(dx2, dx1, length(dx1) < length(dx2));
-    let dy = select(dy2, dy1, length(dy1) < length(dy2));
+    let dx1 = view_pos(px + vec2<i32>(1, 0), size, div) - pos;
+    let dx2 = pos - view_pos(px - vec2<i32>(1, 0), size, div);
+    let dy1 = view_pos(px + vec2<i32>(0, 1), size, div) - pos;
+    let dy2 = pos - view_pos(px - vec2<i32>(0, 1), size, div);
+    let dx = select(dx2, dx1, dot(dx1, dx1) < dot(dx2, dx2));
+    let dy = select(dy2, dy1, dot(dy1, dy1) < dot(dy2, dy2));
     var n = normalize(cross(dx, dy));
     if (dot(n, -pos) < 0.0) {
         n = -n;
     }
     // a hemisphere of samples around the normal, turned by a per-pixel angle
     let a = hash(in.clip.xy) * 6.2831853;
-    let rnd = vec3<f32>(cos(a), sin(a), 0.0);
+    let ca0 = cos(a);
+    let sa0 = sin(a);
+    let rnd = vec3<f32>(ca0, sa0, 0.0);
     let t = normalize(rnd - n * dot(rnd, n));
     let b = cross(n, t);
     // A metre and a half of radius is right for a house corner across the street, but in
     // a bus the hand straps darkened the ceiling a metre away from them, in blotches that
     // moved as the head turned: close to the camera the radius shrinks with the distance.
-    let radius = min(p.params.x, 0.3 + 0.1 * -pos.z);
+    let radius = min(p.params.x, 0.3 + 0.1 * dist);
+    let sx = 1.0 / p.inv_proj[0][0];
+    let sy = 1.0 / p.inv_proj[1][1];
+    let half_w = 0.5 * p.params.z;
+    let half_h = 0.5 * p.params.w;
     var occ = 0.0;
     let count = clamp(i32(p.shift.w), 8, 12);
+    let inv_count = 1.0 / f32(count);
+    // Golden-angle rotation step: cos(2.399963), sin(2.399963)
+    let c_step = -0.73736888;
+    let s_step = 0.67549030;
+    var cs = vec2<f32>(ca0, sa0);
     for (var i = 0; i < count; i = i + 1) {
         let fi = f32(i);
         // a spiral over the hemisphere, denser near the middle
-        let ang = fi * 2.399963 + a;
-        let r = (fi + 0.5) / f32(count);
+        let r = (fi + 0.5) * inv_count;
         let scale = mix(0.15, 1.0, r * r);
-        let s = vec3<f32>(cos(ang) * r, sin(ang) * r, sqrt(max(0.0, 1.0 - r * r)));
+        let s = vec3<f32>(cs.x * r, cs.y * r, sqrt(max(0.0, 1.0 - r * r)));
+        cs = vec2<f32>(cs.x * c_step - cs.y * s_step, cs.x * s_step + cs.y * c_step);
         let sp = pos + (t * s.x + b * s.y + n * s.z) * radius * scale;
         // back to the screen
-        // project: we only have inv_proj, so search the depth at the sample's screen position
-        // using the perspective relation x_ndc = x / (-z * tan) - reconstruct from two points
-        let q = project(sp);
+        let inv_neg_z = 1.0 / (-sp.z);
+        let ndc = vec2<f32>(sp.x * sx, sp.y * sy) * inv_neg_z - p.shift.xy;
+        let q = vec2<f32>((ndc.x + 1.0) * half_w, (1.0 - ndc.y) * half_h);
         if (q.x < 0.0 || q.y < 0.0 || q.x >= p.params.z || q.y >= p.params.w) {
             continue;
         }
-        let qz = lin(textureLoad(t_depth, vec2<i32>(q) * ao_div(), 0));
+        let qz = lin(textureLoad(t_depth, vec2<i32>(q) * div, 0));
         // occluded when the scene surface is in front of the sample, within range
         let dz = qz - sp.z;
-        let range = smoothstep(0.0, 1.0, radius / max(abs(pos.z - qz), 0.0001));
         if (dz > 0.03) {
+            let range = smoothstep(0.0, 1.0, radius / max(abs(pos.z - qz), 0.0001));
             occ = occ + range;
         }
     }
-    var ao = 1.0 - p.params.y * occ / f32(count);
+    var ao = 1.0 - p.params.y * occ * inv_count;
     // --- the street's scale: how much of the sky a point sees past the houses, trees and
     // hills round it (a hemisphere reaching `wide.x` metres, cosine-weighted), and the
     // light the surfaces that block it send back (their picture of the last frame)
@@ -160,19 +182,22 @@ fn fs_ssao(in: VsOut) -> @location(0) vec4<f32> {
         var wocc = 0.0;
         var gi = vec3<f32>(0.0);
         let a2 = a + 1.7;
+        var wcs = vec2<f32>(cos(a2), sin(a2));
         for (var i = 0; i < wcount; i = i + 1) {
             let fi = f32(i);
-            let ang = fi * 2.399963 + a2;
-            let r = (fi + 0.5) / f32(wcount);
+            let r = (fi + 0.5) * 0.125;
             let scale = mix(0.2, 1.0, fract(fi * 0.618034 + a * 0.159155));
-            let s = vec3<f32>(cos(ang) * r, sin(ang) * r, sqrt(max(0.0, 1.0 - r * r)));
+            let s = vec3<f32>(wcs.x * r, wcs.y * r, sqrt(max(0.0, 1.0 - r * r)));
+            wcs = vec2<f32>(wcs.x * c_step - wcs.y * s_step, wcs.x * s_step + wcs.y * c_step);
             let sp = pos + (t * s.x + b * s.y + n * s.z) * wr * scale;
-            let q = project(sp);
+            let inv_neg_z = 1.0 / (-sp.z);
+            let ndc = vec2<f32>(sp.x * sx, sp.y * sy) * inv_neg_z - p.shift.xy;
+            let q = vec2<f32>((ndc.x + 1.0) * half_w, (1.0 - ndc.y) * half_h);
             if (q.x < 0.0 || q.y < 0.0 || q.x >= p.params.z || q.y >= p.params.w) {
                 continue;
             }
             let qc = vec2<i32>(q);
-            let qz = lin(textureLoad(t_depth, qc * ao_div(), 0));
+            let qz = lin(textureLoad(t_depth, qc * div, 0));
             let dz = qz - sp.z;
             // a surface counts for what it takes of the hemisphere: not further in front of
             // the sample than the sample is from the point (a wall over the point, not
@@ -191,13 +216,12 @@ fn fs_ssao(in: VsOut) -> @location(0) vec4<f32> {
                 }
             }
         }
-        wide = 1.0 - p.wide.y * wocc / f32(wcount);
-        bounce = gi * (3.14159265 / f32(wcount)) * p.wide.z;
+        wide = 1.0 - p.wide.y * wocc * 0.125;
+        bounce = gi * (3.14159265 * 0.125) * p.wide.z;
     }
     ao = ao * wide;
     // far away a screen-space radius covers whole buildings: fade the effect out with
     // distance, where it only added shimmer
-    let dist = -pos.z;
     ao = mix(ao, wide, clamp((dist - 60.0) / 140.0, 0.0, 1.0));
     // (the wide occlusion reaches farther: it fades over the next two hundred metres)
     ao = mix(ao, 1.0, clamp((dist - 200.0) / 250.0, 0.0, 1.0));
@@ -264,26 +288,31 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.clip.xy);
     let size = vec2<i32>(i32(p.params.z), i32(p.params.w));
     let d0 = textureLoad(t_depth, px * ao_div(), 0);
-    let z0 = lin(d0);
+    if (d0 <= 0.0) {
+        return vec4<f32>(1.0, 60000.0, 0.0, 0.0);
+    }
+    let dist0 = -lin(d0);
     // Without bounced light (every pipeline but the Enhanced one, and the Enhanced with the
     // bounce off) the blur is the plain 4x4 one: as cheap and as it always was.
+    // Reuse linear view depth from `t_ao.g` (written by `fs_ssao`) instead of 16 strided
+    // full-res `t_depth` reads + `lin()` divisions per pixel.
     if (p.wide.z <= 0.0) {
         var sum0 = 0.0;
         var wsum0 = 0.0;
+        let tol0 = 0.3 + 0.02 * dist0;
         // 4x4 window: every rotation of the 4x4 pattern exactly once, and the depth weight keeps the occlusion from bleeding across an edge (a
         // relative tolerance: far surfaces are allowed a larger step)
         for (var y = -2; y <= 1; y = y + 1) {
             for (var x = -2; x <= 1; x = x + 1) {
                 let c = clamp(px + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
-                let z = lin(textureLoad(t_depth, c * ao_div(), 0));
-                let tol0 = 0.3 + 0.02 * abs(z0);
-                let w = select(0.0, 1.0, abs(z - z0) < tol0);
-                sum0 = sum0 + textureLoad(t_ao, c, 0).r * w;
+                let tap = textureLoad(t_ao, c, 0);
+                let w = select(0.0, 1.0, abs(tap.g - dist0) < tol0);
+                sum0 = sum0 + tap.r * w;
                 wsum0 = wsum0 + w;
             }
         }
         let blurred0 = select(1.0, sum0 / wsum0, wsum0 > 0.0);
-        return vec4<f32>(select(1.0, blurred0, (bitcast<u32>(blurred0) & 0x7f800000u) != 0x7f800000u), select(-z0, 60000.0, d0 <= 0.0), 0.0, 0.0);
+        return vec4<f32>(select(1.0, blurred0, (bitcast<u32>(blurred0) & 0x7f800000u) != 0x7f800000u), dist0, 0.0, 0.0);
     }
     var sum = 0.0;
     var gi_sum = vec3<f32>(0.0);
@@ -294,14 +323,13 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     // pixel to pixel came near it); the bounced light, smooth by nature and noisier by its
     // few hits, takes a looser depth tolerance and a tent over the window, so one hit
     // leaves a soft spot, not a square.
-    let tol = 0.3 + 0.04 * abs(z0);
-    let gtol = 0.5 + 0.1 * abs(z0);
+    let tol = 0.3 + 0.04 * dist0;
+    let gtol = 0.5 + 0.1 * dist0;
     for (var y = -2; y <= 1; y = y + 1) {
         for (var x = -2; x <= 1; x = x + 1) {
             let c = clamp(px + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
-            let z = lin(textureLoad(t_depth, c * ao_div(), 0));
-            let dz = abs(z - z0);
             let tap = textureLoad(t_ao, c, 0);
+            let dz = abs(tap.g - dist0);
             let w = 1.0 - smoothstep(0.5 * tol, tol, dz);
             sum = sum + tap.r * w;
             wsum = wsum + w;
@@ -313,5 +341,5 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let blurred = select(1.0, sum / wsum, wsum > 0.0);
     let gi = select(vec3<f32>(0.0), gi_sum / gsum, gsum > 0.0);
     let pk = bounce_pack(gi);
-    return vec4<f32>(select(1.0, blurred, (bitcast<u32>(blurred) & 0x7f800000u) != 0x7f800000u), select(-z0, 60000.0, d0 <= 0.0), pk.x, pk.y);
+    return vec4<f32>(select(1.0, blurred, (bitcast<u32>(blurred) & 0x7f800000u) != 0x7f800000u), dist0, pk.x, pk.y);
 }

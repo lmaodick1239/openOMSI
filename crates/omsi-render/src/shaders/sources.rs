@@ -327,10 +327,17 @@ fn dx12_classic_fragments(source: &str) -> String {
     let end = start + out[start..].find("\n}").expect("reflection entry point");
     let tail = out[start + reflection.len()..end].replace("weight", "dx12_puddle_weight");
     let reflected = body.replace("*puddle_weight", "dx12_puddle_weight");
-    // The only early return is the rain film, before any of the lighting loops.
+    // Rewrite every return statement in `shade_vanilla` to pack `EnhancedOut` via `tail`.
     let early = "return glass_film_classic(in, film_water);";
+    let early_zero = "return vec4<f32>(0.0);";
+    let early_opaque = "return vec4<f32>(rgb, 1.0);";
     let final_return = "return vec4<f32>(rgb, a);";
-    assert_eq!(reflected.matches("return ").count(), 2);
+    let total_returns = reflected.matches("return ").count();
+    let known_returns = reflected.matches(early).count()
+        + reflected.matches(early_zero).count()
+        + reflected.matches(early_opaque).count()
+        + reflected.matches(final_return).count();
+    assert_eq!(total_returns, known_returns);
     assert_eq!(reflected.matches(early).count(), 1);
     assert_eq!(reflected.matches(final_return).count(), 1);
     let reflected = reflected
@@ -338,6 +345,8 @@ fn dx12_classic_fragments(source: &str) -> String {
             early,
             &format!("let c = glass_film_classic(in, film_water);{tail}"),
         )
+        .replace(early_zero, &format!("let c = vec4<f32>(0.0);{tail}"))
+        .replace(early_opaque, &format!("let c = vec4<f32>(rgb, 1.0);{tail}"))
         .replace(final_return, &format!("let c = vec4<f32>(rgb, a);{tail}"));
     let replacement = format!("    let eye = camera.cam_pos.xyz;{reflected}");
     out.replace_range(start..end, &replacement);
