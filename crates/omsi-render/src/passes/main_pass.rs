@@ -144,7 +144,12 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
-            encode_batches(&mut pass, scene, panes, |pipe| &mask.panes[pipe as usize]);
+            let pane_ind = indirect
+                .and_then(|o| o.pane_depth)
+                .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
+            encode_batches_mdi(&mut pass, scene, panes, pane_ind, |pipe| {
+                &mask.panes[pipe as usize]
+            });
             Some((
                 &cut[..],
                 if f.masked_frame {
@@ -290,6 +295,7 @@ impl Renderer {
         f: &FrameCtx,
         batches: &[Batch],
         pipes: &'p [wgpu::RenderPipeline; 6],
+        indirect: Option<&IndirectOffsets>,
     ) {
         pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
         // Alpha-tested colour draws use alpha-to-coverage, which covers a cut-out's
@@ -306,7 +312,12 @@ impl Renderer {
             *self.counts.borrow_mut().entry(key).or_default() += batches.len() as f64;
         }
         // (the pipelines: plain, cut-out and transmap depth, each without and with culling)
-        encode_batches(pass, scene, batches, |pipe| &pipes[pipe as usize]);
+        let prefill_ind = indirect
+            .and_then(|o| o.prefill)
+            .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
+        encode_batches_mdi(pass, scene, batches, prefill_ind, |pipe| {
+            &pipes[pipe as usize]
+        });
     }
 
     fn ensure_pane_depth(&mut self, width: u32, height: u32) {
@@ -512,13 +523,14 @@ impl Renderer {
                     f,
                     &plan.msaa_safe_batches,
                     self.prefill_pipelines(f.eye_color, f.masked_frame).unwrap(),
+                    mt.indirect,
                 );
                 section_stamp(&mut pass, prefill_timer, true);
             }
             if let Some((batches, pipes)) = prefill {
                 section_stamp(&mut pass, prefill_timer, false);
-                self.encode_prefill(&mut pass, scene, f, batches, pipes);
-                encode_masked(&mut pass, scene, masked);
+                self.encode_prefill(&mut pass, scene, f, batches, pipes, mt.indirect);
+                encode_masked(&mut pass, scene, masked, mt.indirect);
                 section_stamp(&mut pass, prefill_timer, true);
             }
             if sky_late {
@@ -698,12 +710,19 @@ impl Renderer {
             // Refill ordinary scenery here, after its floor and cover have been coloured.
             let pipes = self.prefill_pipelines(f.eye_color, f.masked_frame).unwrap();
             section_stamp(&mut pass, prefill_timer, false);
-            self.encode_prefill(&mut pass, scene, f, &plan.msaa_safe_batches, pipes);
+            self.encode_prefill(
+                &mut pass,
+                scene,
+                f,
+                &plan.msaa_safe_batches,
+                pipes,
+                mt.indirect,
+            );
             section_stamp(&mut pass, prefill_timer, true);
         } else if let Some((batches, pipes)) = prefill {
             section_stamp(&mut pass, prefill_timer, false);
-            self.encode_prefill(&mut pass, scene, f, batches, pipes);
-            encode_masked(&mut pass, scene, masked);
+            self.encode_prefill(&mut pass, scene, f, batches, pipes, mt.indirect);
+            encode_masked(&mut pass, scene, masked, mt.indirect);
             section_stamp(&mut pass, prefill_timer, true);
             if sky_late {
                 self.encode_sky(&mut pass, scene, sky_pipe);
@@ -959,9 +978,15 @@ fn encode_masked<'p>(
     pass: &mut wgpu::RenderPass<'p>,
     scene: &'p Scene,
     masked: Option<(&[Batch], &'p [wgpu::RenderPipeline; 2], &'p wgpu::BindGroup)>,
+    indirect: Option<&IndirectOffsets>,
 ) {
     if let Some((batches, pipes, bg)) = masked {
         pass.set_bind_group(3, bg, &[]);
-        encode_batches(pass, scene, batches, |pipe| &pipes[pipe as usize]);
+        let masked_ind = indirect
+            .and_then(|o| o.masked)
+            .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
+        encode_batches_mdi(pass, scene, batches, masked_ind, |pipe| {
+            &pipes[pipe as usize]
+        });
     }
 }

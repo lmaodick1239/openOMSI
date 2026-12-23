@@ -276,12 +276,27 @@ impl Renderer {
                 .is_some();
         // Preserve roof occlusion even at Low: quality changes particle density,
         // not whether precipitation passes through solid shelter.
-        let precip = (precipitation_roof_needed(raining, snowing)
+        let precip_wanted = precipitation_roof_needed(raining, snowing)
             && f.with_overlays
             && projection.is_none()
             && f.exclude_texture.is_none()
-            && !f.env.no_precip_roof)
-            .then(|| precip_matrix(cam_rel));
+            && !f.env.no_precip_roof;
+        if f.with_overlays && projection.is_none() && f.exclude_texture.is_none() && !precip_wanted
+        {
+            self.shadows.precip.matrix.set(None);
+            self.shadows.precip.last_center.set(None);
+        }
+        let precip_moved = self
+            .shadows
+            .precip
+            .last_center
+            .get()
+            .is_none_or(|(ro, c)| ro != scene.render_origin || (cam_rel - c).length_squared() > 2.25);
+        let redraw_precip = precip_wanted
+            && (self.shadows.precip.matrix.get().is_none()
+                || phase.0 % 4 == 2
+                || precip_moved);
+        let precip = redraw_precip.then(|| precip_matrix(cam_rel));
         ShadowPlan {
             precip,
             moon_shadows,

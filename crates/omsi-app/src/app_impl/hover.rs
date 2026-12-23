@@ -125,7 +125,7 @@ impl App {
             {
                 let (o, d, spread) =
                     self.cockpit_cursor_ray(cam, (s.config.width, s.config.height));
-                p.hovered_part(o, d, spread)
+                p.hovered_part(o, d, spread, !self.perf.input_script.is_empty())
             }
             // (in another player's bus nothing is offered: its switches are the driver's)
             _ => (None, false),
@@ -135,10 +135,14 @@ impl App {
             (Some(found.clone()), true)
         } else if let (Some(w), Some((o, d, spread))) = (self.world.as_ref(), self.cursor_ray_now())
         {
-            let blocked = self.player.as_ref().and_then(|p| p.opaque_body_hit(o, d));
             if let Some(hit) = w
                 .scenery_object_hit(o, d, crate::input_script::SCENERY_OBJECT_REACH, spread)
-                .filter(|h| blocked.map_or(true, |t| t >= h.t))
+                .filter(|h| {
+                    self.player
+                        .as_ref()
+                        .and_then(|p| p.opaque_body_hit(o, d))
+                        .map_or(true, |t| t >= h.t)
+                })
             {
                 (Some((hit.event, true)), true)
             } else {

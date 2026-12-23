@@ -42,6 +42,7 @@ pub(crate) struct PrecipMap {
     pub(crate) view: wgpu::TextureView,
     pub(crate) camera_buf: wgpu::Buffer,
     pub(crate) matrix: std::cell::Cell<Option<Mat4>>,
+    pub(crate) last_center: std::cell::Cell<Option<(DVec3, Vec3)>>,
 }
 
 impl PrecipMap {
@@ -70,6 +71,7 @@ impl PrecipMap {
             view: tex.create_view(&Default::default()),
             camera_buf,
             matrix: std::cell::Cell::new(None),
+            last_center: std::cell::Cell::new(None),
         }
     }
 
@@ -99,12 +101,13 @@ impl Renderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         scene: &Scene,
+        f: &FrameCtx,
         sh: &ShadowPlan,
         shadow_batches: &[Vec<Batch>; SHADOW_LISTS],
+        indirect: Option<&IndirectOffsets>,
         timers: &mut PassTimers,
     ) {
         let (Some(m), Some(bg)) = (sh.precip, scene.precip_bind_group.as_ref()) else {
-            self.shadows.precip.matrix.set(None);
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -127,11 +130,18 @@ impl Renderer {
             multiview_mask: None,
         });
         pass.set_bind_group(0, bg, &[]);
-        encode_batches(&mut pass, scene, &shadow_batches[PRECIP_LIST], |pipe| {
-            &self.shadows.shadow_pipelines[4 + pipe as usize]
-        });
+        let precip_ind = indirect
+            .and_then(|o| scene.indirect_buf.as_ref().map(|b| (b, o.shadow[PRECIP_LIST])));
+        encode_batches_mdi(
+            &mut pass,
+            scene,
+            &shadow_batches[PRECIP_LIST],
+            precip_ind,
+            |pipe| &self.shadows.shadow_pipelines[4 + pipe as usize],
+        );
         drop(pass);
         self.shadows.precip.matrix.set(Some(m));
+        self.shadows.precip.last_center.set(Some((f.ro, f.cam_rel)));
     }
 }
 

@@ -74,6 +74,10 @@ pub(crate) struct DrawIndexedIndirectArgs {
 pub(crate) struct IndirectOffsets {
     pub(crate) main: u32,
     pub(crate) cab: u32,
+    pub(crate) prepass: Option<u32>,
+    pub(crate) prefill: Option<u32>,
+    pub(crate) pane_depth: Option<u32>,
+    pub(crate) masked: Option<u32>,
     pub(crate) shadow: [u32; crate::SHADOW_LISTS],
 }
 

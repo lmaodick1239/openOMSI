@@ -563,6 +563,7 @@ impl Renderer {
     pub(crate) fn upload_indirect_args(
         &self,
         scene: &mut Scene,
+        f: &crate::passes::FrameCtx,
         plan: &crate::passes::batch::DrawPlan,
         shadow_batches: &[Vec<crate::frame_plan::Batch>; crate::SHADOW_LISTS],
         include_main: bool,
@@ -594,6 +595,34 @@ impl Renderer {
             0
         };
         let cab = push(scratch, &plan.cab_batches);
+        let prepass_slice = if self.shares_prepass_depth(f, plan) {
+            plan.prefill_batches()
+        } else {
+            &plan.prepass_batches
+        };
+        let prepass = (f.prepass_on && !prepass_slice.is_empty())
+            .then(|| push(scratch, prepass_slice));
+        let msaa_prepass = plan.msaa_prepass(self, f);
+        let presurface_prefill = plan.presurface_prefill(self, f);
+        let prefill_slice = if presurface_prefill {
+            &plan.msaa_safe_batches[..]
+        } else {
+            plan.prefill_batches()
+        };
+        let prefill = (msaa_prepass && !prefill_slice.is_empty())
+            .then(|| push(scratch, prefill_slice));
+        let (pane_depth, masked) = if msaa_prepass && !presurface_prefill {
+            if let Some((panes, cut)) = plan.masked.as_ref() {
+                (
+                    (!panes.is_empty()).then(|| push(scratch, panes)),
+                    (!cut.is_empty()).then(|| push(scratch, cut)),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let mut shadow = [0u32; crate::SHADOW_LISTS];
         for (k, sb) in shadow_batches.iter().enumerate() {
             shadow[k] = push(scratch, sb);
@@ -618,7 +647,15 @@ impl Renderer {
         if let Some(buf) = scene.indirect_buf.as_ref() {
             self.queue.write_buffer(buf, 0, bytes);
         }
-        Some(crate::frame_plan::IndirectOffsets { main, cab, shadow })
+        Some(crate::frame_plan::IndirectOffsets {
+            main,
+            cab,
+            prepass,
+            prefill,
+            pane_depth,
+            masked,
+            shadow,
+        })
     }
 
     /// Upload the frame's draw list, growing its buffer (and the bind groups that hold it)

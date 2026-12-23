@@ -1134,7 +1134,8 @@ impl Renderer {
         clock.stage(self, "items", "mirror.items");
         plan.split_rain(scene, f.glass_on);
         self.upload_draw_list(scene, &plan.list);
-        let indirect = self.upload_indirect_args(scene, &plan, &shadow_batches, f.env.no_bundles);
+        let indirect =
+            self.upload_indirect_args(scene, &f, &plan, &shadow_batches, f.env.no_bundles);
         clock.stage(self, "upload", "mirror.upload");
         let mirror_queries =
             self.plan_mirror_queries(scene, &f, &plan, camera, projection.is_none());
@@ -1194,7 +1195,15 @@ impl Renderer {
                 indirect.as_ref(),
                 &mut timers,
             );
-            self.encode_precip_map(shadow_enc, scene, &sh, &shadow_batches, &mut timers);
+            self.encode_precip_map(
+                shadow_enc,
+                scene,
+                &f,
+                &sh,
+                &shadow_batches,
+                indirect.as_ref(),
+                &mut timers,
+            );
         }
         if let Some(prepass_enc) = enc.prepass.as_mut() {
             let prepass_batches = if self.shares_prepass_depth(&f, &plan) {
@@ -1202,7 +1211,14 @@ impl Renderer {
             } else {
                 &plan.prepass_batches
             };
-            self.encode_depth_prepass(prepass_enc, scene, &f, prepass_batches, &mut timers);
+            self.encode_depth_prepass(
+                prepass_enc,
+                scene,
+                &f,
+                prepass_batches,
+                indirect.as_ref(),
+                &mut timers,
+            );
             if plan.ground.active() {
                 self.encode_ground(prepass_enc, scene, &plan.ground, &mut timers);
             }

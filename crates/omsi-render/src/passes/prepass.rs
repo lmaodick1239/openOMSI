@@ -11,6 +11,7 @@ impl Renderer {
         scene: &Scene,
         f: &FrameCtx,
         prepass_batches: &[Batch],
+        indirect: Option<&IndirectOffsets>,
         timers: &mut PassTimers,
     ) {
         let (camera, aspect, width, height, ao_on) =
@@ -113,10 +114,19 @@ impl Renderer {
                     pass.set_pipeline(&p.sky);
                     pass.draw(0..3, 0..1);
                 }
-                encode_batches(&mut pass, scene, prepass_batches, |pipe| match motion {
-                    Some((p, _, _)) => &p.prepass[pipe as usize],
-                    None => &self.prepass_pipelines[pipe as usize],
-                });
+                let prepass_ind = indirect
+                    .and_then(|o| o.prepass)
+                    .and_then(|off| scene.indirect_buf.as_ref().map(|b| (b, off)));
+                encode_batches_mdi(
+                    &mut pass,
+                    scene,
+                    prepass_batches,
+                    prepass_ind,
+                    |pipe| match motion {
+                        Some((p, _, _)) => &p.prepass[pipe as usize],
+                        None => &self.prepass_pipelines[pipe as usize],
+                    },
+                );
             }
             for (pipe, bg, target, pass_label) in [
                 (

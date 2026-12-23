@@ -285,6 +285,7 @@ impl Player {
         origin: DVec3,
         dir: Vec3,
         spread: f32,
+        want_body_part: bool,
     ) -> (Option<(String, bool)>, bool) {
         if let Some(i) = self.pick(origin, dir, spread) {
             let def = &self.vehicle.ty.model.meshes[self.vehicle.ty.meshes[i].def_index];
@@ -312,7 +313,8 @@ impl Player {
                 return (Some((ev, true)), true);
             }
         }
-        (self.hovered_body_part(origin, dir), false)
+        let part = want_body_part.then(|| self.hovered_body_part(origin, dir)).flatten();
+        (part, false)
     }
 
     /// The mesh of the bus under a ray when it is no switch, by its file's name.
