@@ -79,16 +79,27 @@ fn shadow_tent_near(uv: vec2<f32>, size: f32, origin: vec2<f32>, z: f32, slope: 
     let inv_r = 1.0 / (SHADOW_TENT * k);
     let slope_texel = slope / size;
     let z0 = z - bias;
-    var sum = 0.0;
-    var wsum = 0.0;
-    for (var q = 0; q < 4; q = q + 1) {
-        let t0 = pl.zw + vec2<f32>(f32(q & 1), f32(q >> 1u)) * 2.0 * k;
-        let a = (origin + t0 + vec2<f32>(1.0)) * inv_dims;
-        let zr = z0 + dot(slope_texel, t0 + vec2<f32>(0.5) - pl.xy);
-        let w = shadow_tent_weights(t0, pl.xy, inv_r);
-        sum = sum + dot(textureGatherCompare(t_shadow, s_shadow, a, zr), w);
-        wsum = wsum + w.x + w.y + w.z + w.w;
-    }
+    // Separable 1D tent weights for the two 2-texel spans on each axis, computed once.
+    let step2 = 2.0 * k;
+    let d0 = pl.zw - pl.xy;
+    let wx0 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(vec2<f32>(d0.x, d0.x + 1.0)) * inv_r);
+    let wx1 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(vec2<f32>(d0.x + step2, d0.x + step2 + 1.0)) * inv_r);
+    let wy0 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(vec2<f32>(d0.y, d0.y + 1.0)) * inv_r);
+    let wy1 = max(vec2<f32>(0.0), vec2<f32>(1.0) - abs(vec2<f32>(d0.y + step2, d0.y + step2 + 1.0)) * inv_r);
+    let wsum = (wx0.x + wx0.y + wx1.x + wx1.y) * (wy0.x + wy0.y + wy1.x + wy1.y);
+    let a00 = (origin + pl.zw + vec2<f32>(1.0)) * inv_dims;
+    let dstep = vec2<f32>(step2) * inv_dims;
+    let dz_base = z0 + dot(slope_texel, d0 + vec2<f32>(0.5));
+    let dzx = slope_texel.x * step2;
+    let dzy = slope_texel.y * step2;
+    let g00 = textureGatherCompare(t_shadow, s_shadow, a00, dz_base);
+    let g10 = textureGatherCompare(t_shadow, s_shadow, a00 + vec2<f32>(dstep.x, 0.0), dz_base + dzx);
+    let g01 = textureGatherCompare(t_shadow, s_shadow, a00 + vec2<f32>(0.0, dstep.y), dz_base + dzy);
+    let g11 = textureGatherCompare(t_shadow, s_shadow, a00 + dstep, dz_base + dzx + dzy);
+    let sum = dot(g00, vec4<f32>(wx0.x * wy0.y, wx0.y * wy0.y, wx0.y * wy0.x, wx0.x * wy0.x))
+        + dot(g10, vec4<f32>(wx1.x * wy0.y, wx1.y * wy0.y, wx1.y * wy0.x, wx1.x * wy0.x))
+        + dot(g01, vec4<f32>(wx0.x * wy1.y, wx0.y * wy1.y, wx0.y * wy1.x, wx0.x * wy1.x))
+        + dot(g11, vec4<f32>(wx1.x * wy1.y, wx1.y * wy1.y, wx1.y * wy1.x, wx1.x * wy1.x));
     return sum / max(wsum, 1e-6);
 }
 
@@ -140,8 +151,14 @@ fn shadow_close(world: vec3<f32>, n: vec3<f32>, ndl: f32, thin: bool) -> vec2<f3
     if (range <= 0.0) {
         return vec2<f32>(1.0, 0.0);
     }
-    let radial = distance(world, camera.cam_pos.xyz);
-    let w = 1.0 - smoothstep(range * 0.78, range * 0.92, radial);
+    let delta = world - camera.cam_pos.xyz;
+    let max_r = range * 0.92;
+    let r2 = dot(delta, delta);
+    if (r2 >= max_r * max_r) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let radial = sqrt(r2);
+    let w = 1.0 - smoothstep(range * 0.78, max_r, radial);
     if (w <= 0.001) {
         return vec2<f32>(1.0, 0.0);
     }

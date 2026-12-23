@@ -532,6 +532,8 @@ pub(crate) struct Prepass {
     pub solid: [wgpu::RenderPipeline; 2],
     /// (drawn in the enhanced main pass, see `encode_prefill`)
     pub msaa_pipelines: Option<[wgpu::RenderPipeline; 6]>,
+    /// (drawn in the Vanilla+ main pass targeting `format`, see `encode_prefill`)
+    pub vanilla_msaa_pipelines: Option<[wgpu::RenderPipeline; 6]>,
     pub eye_pipelines: Option<[wgpu::RenderPipeline; 6]>,
     pub pane_mask: Option<PaneMaskPipelines>,
 }
@@ -549,6 +551,7 @@ pub(crate) struct PaneMaskPipelines {
     pub layout: wgpu::BindGroupLayout,
     pub panes: [wgpu::RenderPipeline; 4],
     pub prefill: [wgpu::RenderPipeline; 2],
+    pub vanilla_prefill: [wgpu::RenderPipeline; 2],
 }
 
 const PREPASS_SOLID: u8 = 3;
@@ -556,11 +559,12 @@ const PREPASS_SOLID: u8 = 3;
 pub(crate) fn prepass(
     device: &wgpu::Device,
     scene: &SceneBase,
+    format: wgpu::TextureFormat,
     msaa: u32,
     enhanced: bool,
 ) -> Prepass {
     let make_prepass_samples = prepass_builder(device, scene);
-    let make_prepass = |kind: u8, cull: bool| make_prepass_samples(kind, cull, 1, false, false);
+    let make_prepass = |kind: u8, cull: bool| make_prepass_samples(kind, cull, 1, None, false);
     let pipelines = [
         make_prepass(0, false),
         make_prepass(0, true),
@@ -588,25 +592,41 @@ pub(crate) fn prepass(
             (2, false),
             (2, true),
         ]
-        .map(|(kind, cull)| make_prepass_samples(kind, cull, msaa, true, rt_gbuf()))
+        .map(|(kind, cull)| make_prepass_samples(kind, cull, msaa, Some(HDR_FORMAT), rt_gbuf()))
+    });
+    let vanilla_msaa_pipelines = (msaa > 1).then(|| {
+        [
+            (0, false),
+            (0, true),
+            (1, false),
+            (1, true),
+            (2, false),
+            (2, true),
+        ]
+        .map(|(kind, cull)| make_prepass_samples(kind, cull, msaa, Some(format), false))
     });
     let eye_pipelines = None;
     let need = pane_mask_textures(crate::gi_binding());
     let pane_mask = (msaa > 1
-        && enhanced
         && MULTISAMPLED_SHADING.load(std::sync::atomic::Ordering::Relaxed)
         && device.limits().max_sampled_textures_per_shader_stage >= need)
-        .then(|| pane_mask(device, scene, msaa));
+        .then(|| pane_mask(device, scene, format, msaa));
     Prepass {
         pipelines,
         solid,
         msaa_pipelines,
+        vanilla_msaa_pipelines,
         eye_pipelines,
         pane_mask,
     }
 }
 
-fn pane_mask(device: &wgpu::Device, scene: &SceneBase, msaa: u32) -> PaneMaskPipelines {
+fn pane_mask(
+    device: &wgpu::Device,
+    scene: &SceneBase,
+    format: wgpu::TextureFormat,
+    msaa: u32,
+) -> PaneMaskPipelines {
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("pane depth"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -635,7 +655,7 @@ fn pane_mask(device: &wgpu::Device, scene: &SceneBase, msaa: u32) -> PaneMaskPip
             "fs_depth",
             cull,
             msaa,
-            false,
+            None,
             false,
             bias,
         )
@@ -658,8 +678,21 @@ fn pane_mask(device: &wgpu::Device, scene: &SceneBase, msaa: u32) -> PaneMaskPip
             "fs_depth_masked",
             cull,
             msaa,
-            true,
+            Some(HDR_FORMAT),
             rt_gbuf(),
+            0,
+        )
+    });
+    let vanilla_prefill = [false, true].map(|cull| {
+        depth_pipeline(
+            device,
+            scene,
+            &masked_pl,
+            "fs_depth_masked",
+            cull,
+            msaa,
+            Some(format),
+            false,
             0,
         )
     });
@@ -667,6 +700,7 @@ fn pane_mask(device: &wgpu::Device, scene: &SceneBase, msaa: u32) -> PaneMaskPip
         layout,
         panes,
         prefill,
+        vanilla_prefill,
     }
 }
 
@@ -684,13 +718,13 @@ pub(crate) fn eye_prepass(
         (2, false),
         (2, true),
     ]
-    .map(|(kind, cull)| make(kind, cull, msaa, true, false))
+    .map(|(kind, cull)| make(kind, cull, msaa, Some(HDR_FORMAT), false))
 }
 
 fn prepass_builder<'a>(
     device: &'a wgpu::Device,
     scene: &'a SceneBase,
-) -> impl Fn(u8, bool, u32, bool, bool) -> wgpu::RenderPipeline + 'a {
+) -> impl Fn(u8, bool, u32, Option<wgpu::TextureFormat>, bool) -> wgpu::RenderPipeline + 'a {
     let prepass_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("prepass"),
         bind_group_layouts: &[Some(&scene.camera_layout), Some(&scene.material_layout)],
@@ -698,12 +732,16 @@ fn prepass_builder<'a>(
     });
     // the prepass culls exactly as the main pass does: a back face that wrote depth
     // here would hide what the main pass then draws behind it
-    move |kind: u8, cull: bool, samples: u32, in_main: bool, surfaces: bool| {
+    move |kind: u8,
+          cull: bool,
+          samples: u32,
+          color_format: Option<wgpu::TextureFormat>,
+          surfaces: bool| {
         let fragment = match kind {
             0 => "fs_depth",
             // (the multisampled prefill in the main pass: only what alpha-to-coverage will
             // cover in full, see `fs_depth_cover`)
-            1 if in_main && samples > 1 => "fs_depth_cover",
+            1 if color_format.is_some() && samples > 1 => "fs_depth_cover",
             1 => "fs_depth_test",
             2 => "fs_depth_transmap",
             PREPASS_SOLID => "fs_depth_solid",
@@ -716,7 +754,7 @@ fn prepass_builder<'a>(
             fragment,
             cull,
             samples,
-            in_main,
+            color_format,
             surfaces,
             0,
         )
@@ -739,7 +777,7 @@ fn depth_pipeline(
     fragment: &str,
     cull: bool,
     samples: u32,
-    in_main: bool,
+    color_format: Option<wgpu::TextureFormat>,
     surfaces: bool,
     bias: i32,
 ) -> wgpu::RenderPipeline {
@@ -778,9 +816,9 @@ fn depth_pipeline(
             fragment: Some(wgpu::FragmentState {
                 module: &scene.shader,
                 entry_point: Some(fragment),
-                targets: &if in_main {
+                targets: &if let Some(format) = color_format {
                     color_targets_for(
-                        HDR_FORMAT,
+                        format,
                         None,
                         wgpu::ColorWrites::empty(),
                         false,

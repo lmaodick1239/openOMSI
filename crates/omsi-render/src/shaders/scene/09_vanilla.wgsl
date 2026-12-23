@@ -91,6 +91,7 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         duv = parallax_uv(duv, in.world, safe_normal(in.normal), normalize(eye - in.world));
     }
     var tex = diffuse_border(textureSampleBias(t_diffuse, s_diffuse, duv, camera.lod.x + road_mip_bias(in.params2.w, material.extra.x > 0.5)), duv);
+    let diffuse_alpha = tex.a;
     if (RICH && is_snow_pane()) {
         // (as the enhanced picture lays it, `glass_snow_with`: no cabin air here, so no
         // defroster, and the height on the glass by the bus's level frame)
@@ -162,6 +163,12 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     // (a blended slot that keeps Omsi.exe's alpha test, `MaterialExtra::alpha_cut`: a
     // livery's clear glass is cut away, its tinted glass blended)
     tex.a = select(tex.a, 0.0, mode > 2.5 && tex.a < ALPHA_REF);
+    // A fully transparent non-water, non-glass blended fragment contributes zero RGB under
+    // SrcAlpha/OneMinusSrcAlpha blending while preserving depth writes (no discard).
+    if (mode > 1.5 && material.ambient.w <= 1.5 && material.emissive.w <= 0.5
+        && (!RICH || !is_snow_pane()) && tex.a * material.color.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
     let unlit = material.params.y > 0.5;
     let geo_n = safe_normal(in.normal);
     // a PBR set beside the diffuse texture and the material's PBR factors (docs/PBR.md): the
@@ -376,7 +383,7 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         // (through `s_ao`, as `glass_blur` reads this texture: OpenGL takes one sampler
         // for a texture in a shader)
         let env = textureSample(t_env, s_ao, env_uv);
-        let diffuse_a = diffuse_border(textureSampleBias(t_diffuse, s_diffuse, duv, camera.lod.x), duv).a;
+        let diffuse_a = diffuse_alpha;
         if (material.params.x < 1.5) {
             // rain: a painted body goes darker and glossier when it is wet, so the bus
             // stands out against a grey street instead of fading into it
@@ -489,7 +496,6 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
             lit = mix(lit, lit * 0.6 + white * 0.12, rs.y * snow_ok);
         }
     }
-    let dist = distance(in.world, camera.cam_pos.xyz);
     let f = 1.0 - exp(-fog_distance(in.world) * camera.fog.w);
     *puddle_weight *= 1.0 - clamp(f, 0.0, 1.0);
     var rgb = mix(lit, camera.fog.xyz, clamp(f, 0.0, 1.0));
@@ -503,6 +509,7 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
         // now - the enhanced path has its own fragment shader (enhanced.wgsl). The branch
         // stays because Metal's fast-math contracts the fog mix above differently without
         // it, and the vanilla picture is to stay what it was to the last code value.
+        let dist = distance(in.world, camera.cam_pos.xyz);
         let vdir = normalize(in.world - camera.cam_pos.xyz);
         let towards_sun = clamp(dot(vdir, camera.sun_dir.xyz), 0.0, 1.0);
         let k = (1.0 - exp(-dist * 0.00045)) * camera.flags.z * (0.55 + 0.45 * clamp(camera.sun_dir.w, 0.0, 1.0));
@@ -511,7 +518,9 @@ fn shade_vanilla(in: FsIn, puddle_weight: ptr<function, f32>, eye: vec3<f32>) ->
     }
     // (a NaN anywhere above - a zero-length vector normalised, 0 x infinity - was a black
     // patch on Windows, e.g. an EN92's headlights while off, and invisible on the Mac)
-    rgb = finite_or(rgb, finite_or(albedo * material.color.rgb * diffuse, albedo));
+    if (!all_finite(rgb)) {
+        rgb = finite_or(albedo * material.color.rgb * diffuse, albedo);
+    }
     var a = tex.a * material.color.a;
     if (mode < 0.5) {
         a = 1.0;

@@ -121,7 +121,7 @@ impl Renderer {
         // multisampled depth (133 MB at 4K) and the main pass loaded it straight back.
         let prefill = (msaa_prepass && !presurface_prefill && targets.is_some())
             .then_some(())
-            .and(self.prefill_pipelines(f.eye_color))
+            .and(self.prefill_pipelines(f.eye_color, f.masked_frame))
             .map(|pipes| (plan.prefill_batches(), pipes));
         let masked = prefill.filter(|_| want_mask).and_then(|_| {
             let (panes, cut) = plan.masked.as_ref()?;
@@ -145,7 +145,15 @@ impl Renderer {
             });
             pass.set_bind_group(0, scene.camera_bind_group.as_ref().unwrap(), &[]);
             encode_batches(&mut pass, scene, panes, |pipe| &mask.panes[pipe as usize]);
-            Some((&cut[..], &mask.prefill, bg))
+            Some((
+                &cut[..],
+                if f.masked_frame {
+                    &mask.prefill
+                } else {
+                    &mask.vanilla_prefill
+                },
+                bg,
+            ))
         });
         let mut main_parts: Vec<wgpu::CommandEncoder> = Vec::new();
         {
@@ -503,7 +511,7 @@ impl Renderer {
                     scene,
                     f,
                     &plan.msaa_safe_batches,
-                    self.prepass_msaa_pipelines.as_ref().unwrap(),
+                    self.prefill_pipelines(f.eye_color, f.masked_frame).unwrap(),
                 );
                 section_stamp(&mut pass, prefill_timer, true);
             }
@@ -688,7 +696,7 @@ impl Renderer {
             );
             // At 1x an excavation still prevents sharing the earlier prepass depth.
             // Refill ordinary scenery here, after its floor and cover have been coloured.
-            let pipes = self.prefill_pipelines(f.eye_color).unwrap();
+            let pipes = self.prefill_pipelines(f.eye_color, f.masked_frame).unwrap();
             section_stamp(&mut pass, prefill_timer, false);
             self.encode_prefill(&mut pass, scene, f, &plan.msaa_safe_batches, pipes);
             section_stamp(&mut pass, prefill_timer, true);

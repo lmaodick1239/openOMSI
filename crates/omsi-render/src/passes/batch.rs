@@ -48,8 +48,8 @@ impl DrawPlan {
     /// omit the excavation prefix unless it will actually be drawn separately.
     pub(crate) fn msaa_prepass(&self, renderer: &Renderer, f: &FrameCtx) -> bool {
         let single = renderer.options.msaa <= 1;
-        if renderer.prepass_msaa_pipelines.is_none()
-            || !f.enhanced
+        if renderer.prefill_pipelines(f.eye_color, f.masked_frame).is_none()
+            || (!f.enhanced && (f.lighting.classic || single))
             || !(f.with_overlays || f.xr_view)
             || (single && !(self.has_presurface && cfg!(target_vendor = "apple")))
             || !f.prepass_on
@@ -397,7 +397,7 @@ impl Renderer {
         let mut prefill = None;
         let mut masked = None;
         let mut msaa_safe_batches = Vec::new();
-        let deferred = has_presurface && f.enhanced;
+        let deferred = has_presurface && (f.enhanced || (!f.lighting.classic && self.options.msaa > 1));
         let pool = self.encoding_pool.as_ref();
         // Both depth and colour consume the same view's depth bands. Build them
         // only if a pass actually needs them, once even with parallel planning.
@@ -495,7 +495,9 @@ impl Renderer {
                 batch_items(scene, &mut items, true, list, &mut main_batches);
                 if f.with_overlays
                     && phase == RenderPhase::Normal
-                    && (!prepass_on || (!f.enhanced && (self.options.msaa > 1 || f.puddles_wanted)))
+                    && (!prepass_on
+                        || (f.lighting.classic && self.options.msaa > 1)
+                        || (!f.enhanced && self.options.msaa <= 1 && f.puddles_wanted))
                 {
                     bands().reorder(list, &mut main_batches[opaque_from..], false);
                 }

@@ -200,6 +200,7 @@ pub struct Renderer {
     /// its own depth laid first (see `encode_prefill`), so that its costly shading runs
     /// once per visible surface.
     prepass_msaa_pipelines: Option<[wgpu::RenderPipeline; 6]>,
+    prepass_msaa_vanilla_pipelines: Option<[wgpu::RenderPipeline; 6]>,
     prepass_eye_pipelines: Option<[wgpu::RenderPipeline; 6]>,
     pane_mask: Option<pipelines::scene::PaneMaskPipelines>,
     pane_depth: Option<((u32, u32), wgpu::TextureView, wgpu::BindGroup)>,
@@ -684,8 +685,14 @@ impl Renderer {
         }
     }
 
-    fn prefill_pipelines(&self, eye_color: bool) -> Option<&[wgpu::RenderPipeline; 6]> {
-        if eye_color {
+    fn prefill_pipelines(
+        &self,
+        eye_color: bool,
+        masked_frame: bool,
+    ) -> Option<&[wgpu::RenderPipeline; 6]> {
+        if !masked_frame {
+            self.prepass_msaa_vanilla_pipelines.as_ref()
+        } else if eye_color {
             self.prepass_eye_pipelines
                 .as_ref()
                 .or(self.prepass_msaa_pipelines.as_ref())
