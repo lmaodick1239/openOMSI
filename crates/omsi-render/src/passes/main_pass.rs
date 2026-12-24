@@ -89,7 +89,7 @@ impl Renderer {
         // depth before cutouts/blends saved more hidden shading than the pass cost.
         let msaa_prepass = plan.msaa_prepass(self, f);
         let presurface_prefill = plan.presurface_prefill(self, f);
-        // A discrete Vulkan GPU can keep the attachments between parts cheaply.
+        // Discrete Vulkan and DX12 adapters can keep the attachments between parts cheaply.
         // Leave small views, tile renderers and the extra HDR attachments alone.
         let mut parts = 1;
         if main_bundles.len() >= 2 && !cfg!(target_vendor = "apple") && !crate::gl_backend() {
@@ -105,7 +105,7 @@ impl Renderer {
                     .is_some_and(|p| p.current_num_threads() >= 4)
             {
                 let info = self.device.adapter_info();
-                if info.backend == wgpu::Backend::Vulkan
+                if matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
                     && info.device_type == wgpu::DeviceType::DiscreteGpu
                 {
                     parts = (plan.main_batches.len() / if f.with_overlays { 1100 } else { 500 })
