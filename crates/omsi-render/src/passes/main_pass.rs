@@ -105,12 +105,17 @@ impl Renderer {
                     .is_some_and(|p| p.current_num_threads() >= 4)
             {
                 let info = self.device.adapter_info();
-                if matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
-                    && info.device_type == wgpu::DeviceType::DiscreteGpu
-                {
-                    parts = (plan.main_batches.len() / if f.with_overlays { 1100 } else { 500 })
+                if info.device_type == wgpu::DeviceType::DiscreteGpu {
+                    // On DX12, extra command lists increase submission and worker
+                    // cost. Split only the large window pass, and only in two.
+                    parts = match info.backend {
+                        wgpu::Backend::Dx12 if f.with_overlays => 2,
+                        wgpu::Backend::Vulkan => (plan.main_batches.len()
+                            / if f.with_overlays { 1100 } else { 500 })
                         .clamp(2, 5)
-                        .min(main_bundles.len());
+                        .min(main_bundles.len()),
+                        _ => 1,
+                    };
                 }
             }
         }
